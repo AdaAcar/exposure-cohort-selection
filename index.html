@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>exposure-select</title>
+<style>
+:root{--ink:#16161a;--mut:#6b6a64;--line:#e4e2da;--bg:#faf9f5;--card:#fff;
+      --acc:#0f6e56;--acc2:#e1f5ee;--warn:#993c1d;--warnbg:#faece7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+ font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,sans-serif}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 28px;
+ position:sticky;top:0;z-index:20;display:flex;align-items:baseline;gap:16px}
+header b{font-size:17px;font-weight:600}header span{color:var(--mut);font-size:13px}
+nav{display:flex;gap:4px;padding:0 28px;background:var(--card);
+ border-bottom:1px solid var(--line);position:sticky;top:53px;z-index:19;overflow-x:auto}
+nav button{background:none;border:none;padding:11px 15px;font:inherit;font-size:14px;
+ color:var(--mut);cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+nav button.on{color:var(--ink);border-bottom-color:var(--acc);font-weight:500}
+nav button:disabled{opacity:.4;cursor:not-allowed}
+main{max-width:1180px;margin:0 auto;padding:26px 28px 70px}
+section{display:none}section.on{display:block}
+h2{font-size:19px;font-weight:600;margin:0 0 6px}
+p.lead{color:var(--mut);margin:0 0 20px;max-width:70ch}
+.card{background:var(--card);border:1px solid var(--line);border-radius:11px;
+ padding:18px;margin-bottom:16px}
+button.go{background:var(--acc);color:#fff;border:none;border-radius:8px;
+ padding:9px 17px;font:inherit;font-weight:500;cursor:pointer}
+button.go:disabled{background:#b9b7ae;cursor:not-allowed}
+button.alt{background:var(--card);color:var(--ink);border:1px solid var(--line);
+ border-radius:8px;padding:8px 15px;font:inherit;cursor:pointer}
+input[type=text],input[type=password],input[type=number],select{font:inherit;padding:7px 10px;
+ border:1px solid var(--line);border-radius:7px;background:var(--card)}
+label{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:7px 9px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);
+ background:#f4f2ec;position:sticky;top:0}
+.scroll{max-height:60vh;overflow:auto;border:1px solid var(--line);border-radius:9px;background:var(--card)}
+.stats{display:flex;gap:11px;flex-wrap:wrap;margin-bottom:16px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;
+ padding:12px 15px;min-width:118px}
+.stat b{display:block;font-size:23px;font-weight:600}
+.stat span{font-size:11.5px;color:var(--mut)}
+.tag{display:inline-block;background:#f1efe8;color:var(--mut);border-radius:20px;
+ padding:1px 8px;font-size:11px;margin:0 3px 3px 0}
+.tag.hot{background:var(--acc2);color:var(--acc)}
+.note{background:var(--warnbg);border-left:3px solid var(--warn);padding:10px 14px;
+ margin:12px 0;font-size:13.5px;border-radius:0}
+.ok{background:var(--acc2);border-left:3px solid var(--acc);padding:10px 14px;
+ margin:12px 0;font-size:13.5px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.sc{width:42px;padding:3px;text-align:center;font:inherit;font-size:13px;
+ border:1px solid var(--line);border-radius:5px;background:var(--card)}
+.sc.empty{background:#fdf6f3;border-color:#e8c3b3}
+.bar{height:6px;background:var(--line);border-radius:4px;min-width:56px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--acc)}
+.hint{font-size:12px;color:var(--mut);margin-top:5px}
+details{margin-top:7px}summary{cursor:pointer;font-size:12.5px;color:var(--acc)}
+.neg{color:var(--warn)}.pos{color:var(--acc)}
+.row{display:flex;gap:14px;align-items:end;flex-wrap:wrap;margin-bottom:12px}
+a{color:#185fa5}.spin{opacity:.55}
+textarea{width:100%;min-height:90px;font:inherit;font-size:13px;padding:9px;
+ border:1px solid var(--line);border-radius:8px;background:var(--card)}
+</style></head><body>
+
+<header><b>exposure-select</b><span id="sub">batch composition — everything stays on this machine</span></header>
+<nav>
+  <button data-t="load" class="on">1 · Load</button>
+  <button data-t="score" disabled>2 · Score</button>
+  <button data-t="batch" disabled>3 · Batch</button>
+  <button data-t="checks" disabled>4 · Checks</button>
+  <button data-t="files">Files</button>
+</nav>
+<main>
+
+<section id="load" class="on">
+  <h2>Load applications</h2>
+  <p class="lead">A CSV export from whatever form tool you use. Column names are matched
+  loosely — github, website, city, product links are recognised, and everything else is
+  treated as free-text answers. Every claimed link gets fetched and checked.</p>
+  <div class="card">
+    <div class="row">
+      <div><label>Applications CSV</label><input type="file" id="csv" accept=".csv"></div>
+      <div><label><input type="checkbox" id="offline"> Skip link fetching (faster, offline)</label></div>
+      <button class="go" id="up">Load and check evidence</button>
+    </div>
+    <div class="hint">Fetching resolves every URL, reads GitHub history, and flags
+    quantitative claims that are negated or belong to someone else. A few hundred
+    applications takes a couple of minutes.</div>
+  </div>
+  <div id="loadout"></div>
+</section>
+
+<section id="score">
+  <h2>Score</h2>
+  <p class="lead">Two separate instruments. <b>Direction</b> asks how someone's capability is
+  <i>allocated</i> — never how much they achieved. <b>Quality</b> is where achievement lives.
+  A 4 in one direction and 0 in the rest is a healthy profile, not a weak one.</p>
+  <div class="card" id="anchors"></div>
+  <div class="card">
+    <div class="row">
+      <div style="flex:1"><label>Optional — let a model propose scores with citations, then confirm</label>
+      <input type="password" id="key" placeholder="ANTHROPIC_API_KEY (stays local, never stored)" style="width:100%"></div>
+      <button class="alt" id="llm">Propose scores</button>
+      <button class="go" id="save">Save scores</button>
+    </div>
+    <div class="hint">Blank cells are unscored. Quality items Tier 0 cannot settle from
+    artifacts alone are left blank on purpose rather than guessed.</div>
+  </div>
+  <div id="scoreout"></div>
+</section>
+
+<section id="batch">
+  <h2>Compose the batch</h2>
+  <p class="lead">Picks the best <i>set</i>, not the top individuals — and tells you for each
+  person whether they got in on strength or because nobody else covers their direction.</p>
+  <div class="card"><div class="row">
+    <div><label>Batch size</label><input type="number" id="k" value="25" min="2" style="width:80px"></div>
+    <button class="go" id="run">Compose</button>
+    <a id="rep" class="alt" style="display:none;text-decoration:none;padding:8px 15px" href="/download/report.html" target="_blank">Open full report</a>
+  </div></div>
+  <div id="batchout"></div>
+</section>
+
+<section id="checks">
+  <h2>Checks</h2>
+  <p class="lead">The selection is only as good as the ratings going in and the assumptions
+  underneath. Run all three before treating a batch as an answer.</p>
+
+  <div class="card">
+    <h3 style="margin:0 0 4px;font-size:16px">Anchor coding sensitivity</h3>
+    <p class="hint" style="margin:0 0 10px">The 0–4 anchors are ordered <i>categories</i>, but the
+    geometry reads them as a ratio scale. This re-runs the whole selection under five
+    different but equally defensible codings and reports how much the batch changes.</p>
+    <button class="alt" id="sens">Run sensitivity</button><div id="sensout"></div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 4px;font-size:16px">Inter-rater reliability</h3>
+    <p class="hint" style="margin:0 0 10px">Have a second reviewer score 50–100 of the same
+    applicants independently, then upload both completed sheets. Nothing downstream means
+    anything if two reviewers disagree, and only this can tell you.</p>
+    <input type="file" id="rel" accept=".csv" multiple>
+    <button class="alt" id="relgo">Compare sheets</button><div id="relout"></div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 4px;font-size:16px">Soft-normalisation ablation</h3>
+    <p class="hint" style="margin:0 0 10px">Soft normalisation compresses how extreme someone
+    can look, which may be removing exactly the outlier profiles you select for. This
+    measures the difference and writes blind cohort sheets so reviewers can settle it.</p>
+    <div class="row">
+      <div style="flex:1"><label>Reviewer names for blind sheets (optional)</label>
+      <input type="text" id="revs" placeholder="onur, cem, umut" style="width:100%"></div>
+      <button class="alt" id="ablgo">Run ablation</button>
+    </div>
+    <div id="ablout"></div>
+  </div>
+</section>
+
+<section id="files">
+  <h2>Files</h2>
+  <p class="lead">Everything written this session.</p>
+  <div class="card"><button class="alt" id="exp">Refresh</button><div id="fileout"></div></div>
+</section>
+
+</main>
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+let RUBRIC=null, APPS=[];
+const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+async function post(url,body){
+  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body||{})});
+  const j=await r.json();
+  if(!r.ok) throw new Error(j.error||"request failed");
+  return j;
+}
+function busy(btn,on,label){ btn.disabled=on; btn.textContent=on?"Working…":label; }
+function enable(t){ $$(`nav button[data-t="${t}"]`).forEach(b=>b.disabled=false); }
+
+$$("nav button").forEach(b=>b.onclick=()=>{
+  $$("nav button").forEach(x=>x.classList.remove("on")); b.classList.add("on");
+  $$("section").forEach(s=>s.classList.remove("on")); $("#"+b.dataset.t).classList.add("on");
+});
+
+(async()=>{ RUBRIC=await post("/api/rubric");
+  const d=RUBRIC.directions.map(x=>`<tr><td><b>${esc(x.label)}</b><div class="hint">${esc(x.question)}</div></td>
+    <td class="hint">${esc(x.looks_like)}</td></tr>`).join("");
+  const sc=Object.entries(RUBRIC.direction_scale).map(([k,v])=>`<b>${k}</b> ${esc(v)}`).join(" &nbsp;·&nbsp; ");
+  $("#anchors").innerHTML=`<div class="hint" style="margin-bottom:9px">${sc}</div>
+    <table>${d}</table>`;
+  $("#k").value=RUBRIC.batch_size;
+})();
+
+$("#up").onclick=async()=>{
+  const f=$("#csv").files[0]; if(!f){alert("choose a CSV first");return;}
+  busy($("#up"),true);
+  try{
+    const j=await post("/api/upload",{csv:await f.text(),offline:$("#offline").checked});
+    APPS=j.applicants;
+    let warn=j.biased.length?`<div class="note"><b>Gate may be modality-biased on
+      ${j.biased.join(", ")}.</b> Applicants whose evidence lives there are being removed
+      disproportionately. Loosen the Tier 0 thresholds before trusting the batch.</div>`:
+      `<div class="ok">Gate looks modality-neutral — no evidence type is being removed
+       disproportionately.</div>`;
+    $("#loadout").innerHTML=`<div class="stats">
+      <div class="stat"><b>${j.n_uploaded}</b><span>uploaded</span></div>
+      <div class="stat"><b>${j.n_passed}</b><span>past evidence gate</span></div>
+      <div class="stat"><b>${j.n_rejected}</b><span>no verifiable artifact</span></div>
+      <div class="stat"><b>${j.flagged_claims}</b><span>claims flagged negated / third-party</span></div>
+    </div>${warn}
+    <details><summary>${j.n_rejected} filtered at the gate</summary>
+      <div class="scroll" style="margin-top:9px"><table><tr><th>Applicant</th><th>Reason</th></tr>
+      ${j.rejected.map(r=>`<tr><td>${esc(r.name||r.id)}</td><td class="hint">${esc(r.why)}</td></tr>`).join("")}
+      </table></div></details>`;
+    renderScores(); enable("score"); enable("batch"); enable("checks");
+    $$('nav button[data-t="score"]')[0].click();
+  }catch(e){ $("#loadout").innerHTML=`<div class="note">${esc(e.message)}</div>`; }
+  busy($("#up"),false,"Load and check evidence");
+};
+
+function renderScores(){
+  const dk=RUBRIC.directions.map(d=>d.key), qk=RUBRIC.quality.map(q=>q.key);
+  const head=`<tr><th>Applicant</th>
+    ${RUBRIC.directions.map(d=>`<th title="${esc(d.question)}">${esc(d.label.split(" ")[0])}</th>`).join("")}
+    ${RUBRIC.quality.map(q=>`<th title="${esc(q.question)}">${esc(q.label.split(" ")[0])}</th>`).join("")}
+    <th>Evidence</th></tr>`;
+  const rows=APPS.map((a,i)=>{
+    const cell=(grp,k)=>{const v=a[grp][k];
+      return `<td><input class="sc ${v==null?"empty":""}" data-i="${i}" data-g="${grp}" data-k="${k}"
+        type="number" min="0" max="4" step="1" value="${v==null?"":v}"></td>`;};
+    const ev=a.evidence.map(e=>`<a href="${esc(e.url)}" target="_blank" class="tag hot">${esc(e.modality||"link")}</a>`).join("")
+      +(a.dead_links?`<span class="tag">${a.dead_links} dead</span>`:"");
+    const flags=a.spans.filter(s=>s.negated||s.third_party);
+    return `<tr><td><b>${esc(a.name||a.id)}</b>
+       ${a.city?`<div class="hint">${esc(a.city)}</div>`:""}
+       ${flags.length?`<details><summary>${flags.length} flagged claim(s)</summary>
+         ${flags.map(s=>`<div class="hint">“${esc(s.quote)}” ${s.negated?'<span class="tag">negated</span>':""}
+           ${s.third_party?'<span class="tag">third party</span>':""}<br>…${esc(s.context)}…</div>`).join("")}
+         </details>`:""}
+       <details><summary>answers</summary><div class="hint mono">${esc(a.text)}</div></details></td>
+      ${dk.map(k=>cell("directions",k)).join("")}${qk.map(k=>cell("quality",k)).join("")}
+      <td>${ev}</td></tr>`;}).join("");
+  $("#scoreout").innerHTML=`<div class="scroll"><table>${head}${rows}</table></div>
+    <div class="hint" style="margin-top:8px">Pink cells are unscored. A batch cannot be
+    composed until direction scores exist — the tool will refuse rather than invent them.</div>`;
+  $$("#scoreout .sc").forEach(inp=>inp.onchange=()=>{
+    const v=inp.value===""?null:Number(inp.value);
+    APPS[inp.dataset.i][inp.dataset.g][inp.dataset.k]=v;
+    inp.classList.toggle("empty",v==null);});
+}
+
+$("#llm").onclick=async()=>{ busy($("#llm"),true);
+  try{ const j=await post("/api/llm",{api_key:$("#key").value});
+    APPS=j.applicants; renderScores();
+    $("#scoreout").insertAdjacentHTML("afterbegin", j.scored?
+      `<div class="ok">Model proposed scores for ${j.scored} of ${j.total}. Every one needs
+       your confirmation — check the flagged claims before accepting.</div>`:
+      `<div class="note">${esc(j.notes[0]||"no scores produced")}</div>`);
+  }catch(e){ alert(e.message); } busy($("#llm"),false,"Propose scores"); };
+
+$("#save").onclick=async()=>{ busy($("#save"),true);
+  try{ const j=await post("/api/scores",{scores:APPS.map(a=>({id:a.id,
+        directions:a.directions,quality:a.quality}))});
+    $("#scoreout").insertAdjacentHTML("afterbegin",
+      `<div class="ok">Saved. ${j.scored_applicants} applicants now have direction scores.</div>`);
+  }catch(e){ alert(e.message); } busy($("#save"),false,"Save scores"); };
+
+$("#run").onclick=async()=>{ busy($("#run"),true);
+  try{
+    await post("/api/scores",{scores:APPS.map(a=>({id:a.id,directions:a.directions,quality:a.quality}))});
+    const j=await post("/api/select",{batch_size:Number($("#k").value)});
+    $("#rep").style.display="inline-block";
+    const cov=Object.entries(j.coverage).map(([k,v])=>
+      `<tr><td>${esc(k.replace(/_/g," "))}</td><td><div class="bar"><i style="width:${v/4*100}%"></i></div></td>
+       <td class="mono">${v.toFixed(1)}</td></tr>`).join("");
+    const rows=j.picks.map(p=>`<tr><td>${p.rank}</td>
+      <td><b>${esc(p.name)}</b>${p.city?`<div class="hint">${esc(p.city)}</div>`:""}</td>
+      <td class="mono">${p.q}</td>
+      <td>${p.top_directions.map(d=>`<span class="tag hot">${esc(d.key)} ${d.score}</span>`).join("")}</td>
+      <td class="mono">${p.quality_term.toFixed(2)} <span class="${p.novelty_term<-0.25?"neg":"pos"}">${p.novelty_term.toFixed(2)}</span></td>
+      <td>${esc(p.reason)}</td>
+      <td>${p.evidence.map(u=>`<a href="${esc(u)}" target="_blank" class="tag">link</a>`).join("")}</td></tr>`).join("");
+    $("#batchout").innerHTML=`<div class="stats">
+      <div class="stat"><b>${j.picks.length}</b><span>selected</span></div>
+      <div class="stat"><b>${j.n_pool}</b><span>qualified pool</span></div>
+      <div class="stat"><b>${j.differs_from_topk}</b><span>differ from ranking by quality</span></div>
+      <div class="stat"><b>${j.faultline.fg.toFixed(2)}</b><span>faultline</span></div></div>
+      <div class="${j.faultline.fg<0.35?"ok":"note"}">Subgroup faultline: ${esc(j.faultline.interpretation)}</div>
+      <div class="card"><h3 style="margin:0 0 9px;font-size:16px">Selected, in pick order</h3>
+      <div class="scroll"><table><tr><th>#</th><th>Applicant</th><th>q</th><th>Top directions</th>
+      <th>quality + novelty</th><th>Why in</th><th>Evidence</th></tr>${rows}</table></div>
+      <div class="hint" style="margin-top:8px">Every gain splits exactly into a quality term
+      and a novelty term. A near-zero novelty term means they got in on strength; a strongly
+      negative one means they cover something nobody else does.</div></div>
+      ${j.swapped_out.length?`<div class="card"><h3 style="margin:0 0 6px;font-size:16px">Would have been taken on quality alone</h3>
+      <div class="hint">${j.swapped_out.map(s=>esc(s.name)+" ("+s.q+")").join(" · ")}</div></div>`:""}
+      <div class="card"><h3 style="margin:0 0 9px;font-size:16px">Direction coverage</h3>
+      <table>${cov}</table></div>`;
+  }catch(e){ $("#batchout").innerHTML=`<div class="note">${esc(e.message)}</div>`; }
+  busy($("#run"),false,"Compose"); };
+
+$("#sens").onclick=async()=>{ busy($("#sens"),true);
+  try{ const j=await post("/api/sensitivity",{batch_size:Number($("#k").value)});
+    const ov=Object.entries(j.overlap_vs_reference).map(([n,v])=>
+      `<tr><td>${esc(n)}</td><td><div class="bar"><i style="width:${v*100}%"></i></div></td>
+       <td class="mono">${v.toFixed(2)}</td></tr>`).join("");
+    $("#sensout").innerHTML=`<div class="stats" style="margin-top:14px">
+      <div class="stat"><b>${j.min_overlap.toFixed(2)}</b><span>worst-case overlap</span></div>
+      <div class="stat"><b>${j.stable_core_size}/${j.k}</b><span>picked under every coding</span></div>
+      <div class="stat"><b>${j.intensity_picks_changed}</b><span>picks change without intensity</span></div></div>
+      <div class="${j.min_overlap>=0.8?"ok":"note"}">${esc(j.verdict)}</div>
+      <table>${ov}</table>`;
+  }catch(e){ $("#sensout").innerHTML=`<div class="note">${esc(e.message)}</div>`; }
+  busy($("#sens"),false,"Run sensitivity"); };
+
+$("#relgo").onclick=async()=>{ const fs=[...$("#rel").files];
+  if(fs.length<2){alert("select at least two completed review sheets");return;}
+  busy($("#relgo"),true);
+  try{ const j=await post("/api/reliability",{sheets:await Promise.all(fs.map(f=>f.text()))});
+    const rows=Object.entries(j.per_item).map(([k,v])=>
+      `<tr><td>${esc(k.replace(/_/g," "))}</td><td class="mono ${v.alpha<0.667?"neg":""}">${v.alpha.toFixed(3)}</td>
+       <td class="mono">${v.icc_2_1.toFixed(3)}</td><td class="mono">${v.icc_2_k.toFixed(3)}</td></tr>`).join("");
+    const halo=Object.entries(j.halo).map(([p,h])=>
+      `<div class="hint">${esc(p.split("/").pop())}: PC1 ${h.pc1_variance_share} — ${esc(h.verdict)}</div>`).join("");
+    $("#relout").innerHTML=`<div class="${j.items_below_usable_threshold.length?"note":"ok"}"
+      style="margin-top:12px">${esc(j.verdict)}</div>
+      <table><tr><th>Item</th><th>Krippendorff α</th><th>ICC(2,1)</th><th>ICC(2,k)</th></tr>${rows}</table>
+      <div class="hint" style="margin-top:8px">α ≥ 0.80 usable, 0.667–0.80 tentative.
+      ICC(2,k) is the reliability you get from averaging both reviewers — that is what tells
+      you whether double-rating pays for itself. Leniency spread ${j.leniency_spread}.</div>
+      ${halo}`;
+  }catch(e){ $("#relout").innerHTML=`<div class="note">${esc(e.message)}</div>`; }
+  busy($("#relgo"),false,"Compare sheets"); };
+
+$("#ablgo").onclick=async()=>{ busy($("#ablgo"),true);
+  try{ const j=await post("/api/ablation",{batch_size:Number($("#k").value),reviewers:$("#revs").value});
+    const f=["mean_q","mean_atypicality","max_atypicality","extreme_retention","faultline","direction_coverage"];
+    const rows=f.map(k=>`<tr><td>${esc(k.replace(/_/g," "))}</td>
+      <td class="mono">${j.soft_normalised[k]}</td><td class="mono">${j.raw_whitened[k]}</td></tr>`).join("");
+    $("#ablout").innerHTML=`<div class="note" style="margin-top:12px">${esc(j.note)}</div>
+      <table><tr><th></th><th>soft normalised (default)</th><th>raw whitened</th></tr>${rows}</table>
+      <div class="hint" style="margin-top:8px"><b>extreme retention</b> is the one to read: the
+      share of the most atypical qualified applicants each variant actually takes. Overlap
+      ${j.overlap}, ${j.picks_differing} of ${j.k} picks differ.</div>
+      ${j.blind?`<div class="ok">${esc(j.blind.instructions)}<br>
+        ${j.blind.sheets.map(s=>`<a href="/download/${esc(s)}">${esc(s)}</a>`).join(" · ")}</div>`:""}`;
+  }catch(e){ $("#ablout").innerHTML=`<div class="note">${esc(e.message)}</div>`; }
+  busy($("#ablgo"),false,"Run ablation"); };
+
+$("#exp").onclick=async()=>{ const j=await post("/api/export");
+  $("#fileout").innerHTML=j.files.length?`<ul>${j.files.map(f=>
+    `<li><a href="/download/${esc(f)}" target="_blank">${esc(f)}</a></li>`).join("")}</ul>`:
+    `<div class="hint">Nothing written yet.</div>`; };
+</script></body></html>
