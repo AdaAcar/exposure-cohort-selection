@@ -11,6 +11,11 @@ is new.
 Tier 0 no longer invents direction scores (see tier0.py). That means a run
 with neither a model nor a filled review sheet has no directions to compose a
 batch from, and will stop after writing the sheet rather than fabricate them.
+
+While the rubric sets `require_human_confirmation`, Tier 1 model scores are
+proposals and nothing qualifies on them alone, so a run without a filled
+review sheet stops at qualification rather than composing a batch nobody
+reviewed.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -217,10 +223,32 @@ def main(argv=None) -> int:
               f"with --review {sheet}.", file=sys.stderr)
         return 2
 
+    # `human_confirmed` means a person confirmed THESE scores, which is exactly
+    # `score_source == "human"` (what qualify.qualified_set checks on the web
+    # path). It is not "the applicant has live links" — live links say nothing
+    # about whether anybody read the application.
     qualified, deferred = [], []
     for a in scored:
-        (qualified if rubric.passes_gates(a.quality, bool(a.verified_artifacts))[0]
-         else deferred).append(a)
+        ok, why = rubric.passes_gates(a.quality, a.score_source == "human")
+        if ok:
+            qualified.append(a)
+        else:
+            deferred.append((a, why))
+
+    if not qualified:
+        counts = Counter(why for _, why in deferred)
+        print("\nNothing qualified — composition runs only inside the qualified "
+              "set, so there is nothing to compose.", file=sys.stderr)
+        for why, n in counts.most_common():
+            print(f"  {n} × {why}", file=sys.stderr)
+        if counts.get("not yet human-confirmed"):
+            sheet = (Path(args.review) if args.review
+                     else write_review_sheet(shortlist, rubric, out / "review.csv"))
+            print(f"\nModel scores are proposals, not confirmations, and the rubric "
+                  f"sets\nrequire_human_confirmation: true. Fill {sheet} and re-run "
+                  f"with\n--review {sheet}.", file=sys.stderr)
+        return 2
+
     if len(qualified) <= k:
         print(f"  note: only {len(qualified)} qualified for {k} places — "
               f"composition has nothing to choose between.")

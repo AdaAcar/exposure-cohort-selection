@@ -99,8 +99,9 @@ edited by hand and resumed.
 `serve.py` + `pipeline.py` (the web reviewer workspace) implement Stage A/B/C as
 described above. `run.py` / `exposure-select run` (`cli.py`) implements an older,
 simpler Tier 0 → Tier 1 (LLM) → Tier 2 (review sheet) → Tier 3 (select) path that
-does **not** use `triage.py`, `qualify.py` or `robust.py`. See §5 for the
-invariant discrepancy this creates.
+does **not** use `triage.py`, `qualify.py` or `robust.py`. Its qualification check
+is `rubric.passes_gates`, which duplicates the gate logic in
+`qualify.qualified_set`; see §5 for the invariant divergence this once created.
 
 ---
 
@@ -227,15 +228,18 @@ Future modifications must not violate these.
 13. **Local by default.** The server binds to 127.0.0.1; applicant data does not
     leave the machine.
 
-**Known discrepancy — flagged, not resolved.** The CLI path
-(`cli.py`, around the `passes_gates` call) passes `bool(a.verified_artifacts)` as
-the `human_confirmed` argument. An applicant with live links is therefore treated
-as human-confirmed, so a CLI run with `ANTHROPIC_API_KEY` set and no review sheet
-can compose a batch from model-only scores. This violates invariant 5. The web
-path (`qualify.qualified_set`) enforces it correctly by checking
-`score_source == "human"`. Do not "fix" this silently as a side effect of other
-work — it is a real behavioural change to an admissions path and deserves its own
-decision record.
+**Resolved discrepancy — invariant 5 on the CLI path.** The CLI used to pass
+`bool(a.verified_artifacts)` as `passes_gates`'s `human_confirmed` argument, so an
+applicant with live links counted as human-confirmed and a run with
+`ANTHROPIC_API_KEY` set and no review sheet could compose a batch from model-only
+scores. It now passes `a.score_source == "human"`, the same test the web path
+(`qualify.qualified_set`) applies, and refuses with exit 2 — naming the blocking
+gate and the sheet to fill — when that leaves nobody qualified. The decision
+behind it: a working link is evidence about an artifact, never evidence that a
+person read the application, and `require_human_confirmation` is the one gate
+whose whole purpose is to wait for the human. Two tests in `tests/test_all.py`
+pin both halves (refusal without a sheet, composition once a reviewer has moved a
+score). Nothing on the web path changed.
 
 ---
 
@@ -335,8 +339,8 @@ gate must not favour applicants whose work happens to live on a code host).
   `shipping_velocity`, `reciprocity`. `evidence_verifiability` no longer exists —
   a test asserts its absence — but stale references remain in `tier0.py`'s
   docstring and in a dead branch of `rubric_score.py`.
-- README.md's install section says "52 tests"; the suite is **80** tests
-  (QUICKSTART.md is correct, and `python verify_install.py` reports 80/80 passing).
+- README.md's install section says "52 tests"; the suite is **82** tests
+  (QUICKSTART.md is correct, and `python verify_install.py` reports 82/82 passing).
 - The repository root contains `exposure-batch-review-copilot/`, a byte-identical
   packaged snapshot of the source tree, plus a `.zip`. **`src/`, `serve.py` and `rubric.yaml` at the
   repository root are the live copy**; the nested directory is `pack.sh` output and

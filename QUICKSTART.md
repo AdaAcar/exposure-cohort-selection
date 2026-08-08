@@ -4,7 +4,7 @@ You need Python 3.10+ and three packages.
 
 ```bash
 pip install numpy pyyaml requests
-python verify_install.py        # checks everything is present, runs 80 tests
+python verify_install.py        # checks everything is present, runs 82 tests
 python serve.py                 # opens http://127.0.0.1:8000
 ```
 

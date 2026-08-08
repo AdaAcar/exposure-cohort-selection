@@ -938,6 +938,71 @@ def test_cli_refuses_to_fabricate_directions():
     assert "does not produce them by design" in r.stderr
 
 
+def _fake_tier1(apps, rubric, model="", api_key=None):
+    """Tier 1 stand-in, so these tests need no API key: model-only scores that
+    clear every numeric gate, plus a live artifact — the exact state the CLI
+    used to mistake for human review."""
+    for i, a in enumerate(apps):
+        a.artifacts = [{"url": f"https://example.com/{a.id}", "ok": True,
+                        "modality": "code"}]
+        prim = rubric.direction_keys[i % len(rubric.direction_keys)]
+        a.directions = {k: (4.0 if k == prim else 1.0) for k in rubric.direction_keys}
+        a.quality = {k: 3.0 for k in rubric.quality_keys}
+        a.score_source = "llm"
+    return apps
+
+
+def _run_cli_with_fake_tier1(argv):
+    import contextlib
+    import io
+    import exposure_select.cli as cli
+    real, cli.score_with_model = cli.score_with_model, _fake_tier1
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+    finally:
+        cli.score_with_model = real
+    return code, err.getvalue()
+
+
+def test_cli_requires_human_confirmation_not_merely_live_links():
+    """Regression. The CLI passed bool(a.verified_artifacts) as `human_confirmed`,
+    so having a working link counted as being reviewed and a run with a model and
+    no review sheet composed a batch from model-only scores. Invariant 5, and the
+    one place the machine has to stop and wait for a person."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        code, err = _run_cli_with_fake_tier1(
+            ["run", str(SAMPLE), "--offline", "-o", d, "-k", "5"])
+        assert code == 2, f"model-only scores reached composition (exit {code})"
+        assert "not yet human-confirmed" in err
+        assert not (Path(d) / "selection.json").exists()
+        assert not (Path(d) / "report.html").exists()
+        assert (Path(d) / "review.csv").is_file(), "refused without leaving a sheet"
+
+
+def test_cli_composes_once_a_reviewer_has_confirmed():
+    """The other half of the same invariant: confirmation unblocks composition,
+    so the gate cannot be satisfied by refusing everybody."""
+    import csv as _csv
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        argv = ["run", str(SAMPLE), "--offline", "-o", d, "-k", "5"]
+        assert _run_cli_with_fake_tier1(argv)[0] == 2
+        sheet = Path(d) / "review.csv"
+        rows = list(_csv.DictReader(sheet.read_text(encoding="utf-8-sig").splitlines()))
+        for row in rows:
+            row["agency"] = "4"                     # a reviewer moving a score
+        with sheet.open("w", newline="", encoding="utf-8") as f:
+            w = _csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        code, err = _run_cli_with_fake_tier1(argv + ["--review", str(sheet)])
+        assert code == 0, err[-400:]
+        assert (Path(d) / "selection.json").is_file()
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items())
            if n.startswith("test_") and callable(f)]
