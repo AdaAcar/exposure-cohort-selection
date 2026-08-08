@@ -1,0 +1,329 @@
+"""The funnel, end to end.
+
+    N --[A: cheap, high recall]--> M --[B: human]--> K --[C: composition]--> 25
+
+This module is glue. All of the substance lives in triage.py, qualify.py and
+robust.py; what happens here is ordering, caching and the funnel accounting that
+makes the scalability claim checkable rather than asserted.
+
+The one architectural rule enforced here: **Stage C only ever sees the qualified
+set.** There is no code path by which an unqualified applicant reaches the
+optimiser, because "the algorithm let in someone weak because they were unusual"
+is the failure that would end the product's credibility in one meeting.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .claims import research_pack
+from .compare import build_standard_cohorts, compare_cohorts
+from .enrich import derive_signals, enrich
+from .ingest import load_applications
+from .qualify import (apply_proposals, disagreement_table, dual_review_sample,
+                      qualified_set)
+from .robust import classify, counterfactuals, robust_selection
+from .select import select_batch
+from .store import AuditEvent, Store
+from .tier0 import classify_modality, modality_balance_report, run_tier0
+from .triage import band_health, funnel_summary, review_budget, run_triage
+
+
+class Pipeline:
+    def __init__(self, rubric, out_dir="out", offline=False, github_token=None):
+        self.rubric = rubric
+        self.out = Path(out_dir)
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.store = Store(self.out)
+        self.offline = offline
+        self.github_token = github_token
+        self.apps: list = []
+        self.triage: dict = {}
+        self.funnel: dict = {}
+        self.balance: dict = {}
+        self.timings: dict = {}
+
+    # -- Stage A ----------------------------------------------------------
+    def load(self, csv_path_or_text, is_text=False) -> dict:
+        t0 = time.time()
+        if is_text:
+            tmp = self.out / "_upload.csv"
+            tmp.write_text(csv_path_or_text, encoding="utf-8")
+            csv_path_or_text = tmp
+        self.apps = load_applications(csv_path_or_text)
+        for a in self.apps:
+            a.stage = "triage"
+        self.timings["load_s"] = round(time.time() - t0, 2)
+        return {"n": len(self.apps)}
+
+    def _resolve(self, subset):
+        """Pass 2 — network resolution, plausible candidates only. This is the
+        line that makes the cost model real: `subset`, never `self.apps`."""
+        enrich(subset, github_token=self.github_token,
+               cache_path=str(self.out / ".enrich_cache.json"), offline=self.offline)
+        for a in subset:
+            for art in a.artifacts:
+                art["modality"] = classify_modality(art["url"]) if art.get("ok") else None
+
+    def _deep(self, subset):
+        """Pass 3 — the expensive read. Deterministic here; swap in a model call
+        and only this shrinking subset pays for it."""
+        for a in subset:
+            a.signals.update(derive_signals(a))
+            a.signals["summary"] = _summarise(a)
+            a.signals["research_pack"] = research_pack(a, a.signals["summary"])
+
+    def stage_a(self) -> dict:
+        t0 = time.time()
+        self.triage = run_triage(self.apps, self.rubric,
+                                 resolve_fn=self._resolve, deep_fn=self._deep)
+        run_tier0(self.apps, self.rubric)
+        for a in self.apps:
+            a.triage_state = self.triage[a.id].state
+        advanced = [a for a in self.apps if a.triage_state in ("advance", "human_triage")]
+        self.balance = modality_balance_report(self.apps, advanced)
+        self.funnel = funnel_summary(self.triage, len(self.apps))
+        self.funnel["review_budget"] = review_budget(len(self.apps), self.rubric.triage)
+        self.funnel["band_health"] = band_health(self.triage, self.rubric.triage)
+        self.timings["stage_a_s"] = round(time.time() - t0, 2)
+        return self.funnel
+
+    # -- Stage B ----------------------------------------------------------
+    def review_pool(self):
+        return [a for a in self.apps if a.triage_state in ("advance", "human_triage")]
+
+    def stage_b_propose(self) -> dict:
+        pool = self.review_pool()
+        for a in pool:
+            a.stage = "qualification"
+            apply_proposals(a, self.rubric)
+            for p in a.signals.get("proposals", []):
+                self.store.record(AuditEvent(a.id, "propose", p["item"],
+                                             proposed=p["proposed"],
+                                             reviewer_id="system"))
+        return {"n_pool": len(pool),
+                "dual_review": dual_review_sample(pool, self.rubric),
+                "human_only_items": [p["item"] for p in
+                                     (pool[0].signals.get("proposals", []) if pool else [])
+                                     if p["source"] == "human_only"]}
+
+    def apply_scores(self, rows, reviewer_id="reviewer") -> dict:
+        by_id = {a.id: a for a in self.apps}
+        n = 0
+        for row in rows:
+            a = by_id.get(row.get("id"))
+            if not a:
+                continue
+            props = {p["item"]: p["proposed"] for p in a.signals.get("proposals", [])}
+            for k, v in (row.get("directions") or {}).items():
+                if k in self.rubric.directions and v not in (None, ""):
+                    prev = a.directions.get(k)
+                    a.directions[k] = float(v)
+                    self.store.record_score_change(a.id, k, prev, props.get(k),
+                                                   float(v), reviewer_id,
+                                                   row.get("reason", ""))
+                    n += 1
+            for k, v in (row.get("quality") or {}).items():
+                if k in self.rubric.quality and v not in (None, ""):
+                    prev = a.quality.get(k)
+                    a.quality[k] = float(v)
+                    self.store.record_score_change(a.id, k, prev, props.get(k),
+                                                   float(v), reviewer_id,
+                                                   row.get("reason", ""))
+                    n += 1
+            a.score_source = "human"
+        return {"updated": n}
+
+    def stage_b_qualify(self) -> dict:
+        res = qualified_set(self.review_pool(), self.rubric)
+        for a in res["qualified"]:
+            a.stage = "qualified"
+        return {"n_qualified": res["n_qualified"],
+                "blocked": res["blocked"][:200], "rule": res["rule"],
+                "disagreement": disagreement_table(self.review_pool())[:25]}
+
+    # -- Stage C ----------------------------------------------------------
+    def vectors(self, pool):
+        X = np.array([[float(a.directions.get(k) or 0.0)
+                       for k in self.rubric.direction_keys] for a in pool], float)
+        q = np.array([self.rubric.quality_scalar(a.quality) for a in pool], float)
+        return X, q
+
+    def stage_c(self, k=25, locked=None, excluded=None, human=None,
+                n_runs=None) -> dict:
+        t0 = time.time()
+        pool = qualified_set(self.review_pool(), self.rubric)["qualified"]
+        if len(pool) < 2:
+            raise ValueError(f"only {len(pool)} applicants are qualified — "
+                             f"Stage C runs strictly inside the qualified set")
+        ids = [a.id for a in pool]
+        pos = {a.id: i for i, a in enumerate(pool)}
+        lock_i = [pos[x] for x in (locked or []) if x in pos]
+        excl_i = [pos[x] for x in (excluded or []) if x in pos]
+        k = min(k, len(pool))
+
+        rob = robust_selection(*self.vectors(pool), self.rubric, k=k,
+                               preselected=lock_i, excluded=excl_i, n_runs=n_runs)
+        X, q = self.vectors(pool)
+        sel, trace, meta = select_batch(X, q, k=k, preselected=lock_i, excluded=excl_i)
+        for a in (pool[i] for i in sel):
+            a.stage = "cohort"
+
+        boundary = rob["composition_sensitive"] + rob["near_misses"][:10]
+        cf = counterfactuals(X, q, self.rubric, sel, boundary[:20])
+        cohorts = build_standard_cohorts(X, q, self.rubric, k, rob,
+                                         human=[pos[h] for h in (human or []) if h in pos])
+        cmp = compare_cohorts(X, q, self.rubric, cohorts,
+                              inclusion=rob["inclusion_probability"])
+
+        for x in (locked or []):
+            self.store.record(AuditEvent(x, "lock", reviewer_id="reviewer"))
+        for x in (excluded or []):
+            self.store.record(AuditEvent(x, "exclude", reviewer_id="reviewer"))
+
+        self.timings["stage_c_s"] = round(time.time() - t0, 2)
+        atyp = meta.pop("atypicality")
+        meta.pop("intensity", None)
+        return {
+            "ids": ids,
+            "selected": [ids[i] for i in sel],
+            "groups": classify(rob, ids),
+            "inclusion_probability": {ids[i]: v
+                                      for i, v in rob["inclusion_probability"].items()},
+            "counterfactuals": [{**c, "candidate_id": ids[c["candidate"]],
+                                 "would_displace_id": ids[c["would_displace"]],
+                                 "closest_substitute_ids":
+                                     [ids[s] for s in c["closest_substitutes"]]}
+                                for c in cf],
+            "comparison": {"cohorts": {n: [ids[i] for i in s] for n, s in cohorts.items()},
+                           **cmp},
+            "trace": [{**t, "id": ids[t["index"]]} for t in trace],
+            "atypicality": {ids[i]: round(float(v), 2) for i, v in enumerate(atyp)},
+            "meta": meta, "n_runs": rob["n_runs"], "stability": rob["stability"],
+            "seats_contested": rob["seats_contested"], "framing": rob["framing"],
+            "locked": locked or [], "excluded": excluded or [],
+        }
+
+    # -- reporting --------------------------------------------------------
+    def dashboard(self) -> dict:
+        pool = self.review_pool()
+        qual = qualified_set(pool, self.rubric)
+        scored = [a for a in pool if a.score_source == "human"]
+        ov = self.store.override_rate()
+        packs = [a.signals.get("research_pack", {}) for a in self.apps]
+        conflicts = sum(1 for p in packs if p.get("contradictions"))
+        manual = sum(1 for p in packs
+                     if (p.get("accessibility") or {}).get("needs_manual_verification"))
+        return {
+            "total_applications": len(self.apps),
+            "automatically_processed": len(self.apps),
+            **{k: self.funnel.get(k, 0) for k in
+               ("advance", "human_triage", "hold", "reject")},
+            "human_triage_queue": self.funnel.get("human_triage", 0),
+            "advanced_to_qualification": len(pool),
+            "fully_reviewed": len(scored),
+            "qualified": qual["n_qualified"],
+            "target_cohort": self.rubric.policy.get("batch_size", 25),
+            "human_load_fraction": self.funnel.get("human_load_fraction"),
+            "cost_shape": self.funnel.get("cost_shape"),
+            "human_override_rate": ov["override_rate"],
+            "evidence_conflict_rate": round(conflicts / max(len(self.apps), 1), 3),
+            "manual_verification_required": manual,
+            "high_uncertainty": sum(1 for r in self.triage.values() if r.uncertain),
+            "timings": self.timings,
+            "versions": self.store.versions.to_dict(),
+        }
+
+    def table(self) -> list[dict]:
+        """One row per applicant — the primary interface at any N."""
+        qual_ids = {a.id for a in qualified_set(self.review_pool(), self.rubric)["qualified"]}
+        rows = []
+        for a in self.apps:
+            pack = a.signals.get("research_pack") or {}
+            acc = pack.get("accessibility") or {}
+            cred = pack.get("credibility") or {}
+            tri = a.signals.get("triage") or {}
+            missing = [k for k in self.rubric.quality_keys if a.quality.get(k) is None]
+            rows.append({
+                "id": a.id, "name": a.name or a.id, "city": a.city,
+                "stage": a.stage, "triage_state": a.triage_state,
+                "review_worthiness": tri.get("review_worthiness"),
+                "review_status": ("scored" if a.score_source == "human" else
+                                  "proposed" if a.signals.get("proposals") else "unreviewed"),
+                "agency": a.quality.get("agency"),
+                "quality": (round(self.rubric.quality_scalar(a.quality), 2)
+                            if not missing else None),
+                "evidence_accessibility": acc.get("band"),
+                "claim_confidence": cred.get("score"),
+                "n_claims": pack.get("n_claims", 0),
+                "evidence_conflict": bool(pack.get("contradictions")),
+                "needs_manual_verification": bool(acc.get("needs_manual_verification")),
+                "uncertainty": tri.get("uncertain", False),
+                "qualified": a.id in qual_ids,
+                "unscored_items": missing,
+            })
+        return rows
+
+
+QUEUES = {
+    "ambiguous_triage": lambda r: r["triage_state"] == "human_triage",
+    "evidence_conflict": lambda r: r["evidence_conflict"],
+    "manual_verification": lambda r: r["needs_manual_verification"],
+    "qualification_boundary": lambda r: (r["quality"] is not None
+                                         and 1.1 <= r["quality"] <= 1.9),
+    "unscored": lambda r: (r["triage_state"] in ("advance", "human_triage")
+                           and bool(r["unscored_items"])),
+    "qualified": lambda r: r["qualified"],
+    "low_priority_hold": lambda r: r["triage_state"] == "hold",
+}
+
+
+def queues(rows: list[dict]) -> dict:
+    """Reviewers work a queue, never the whole pool. At 15,000 applicants
+    browsing is not a workflow, and multiple reviewers can hold different
+    queues concurrently without colliding."""
+    return {name: [r["id"] for r in rows if fn(r)] for name, fn in QUEUES.items()}
+
+
+def _summarise(app) -> str:
+    """Neutral 3-sentence summary. Deterministic so the demo runs without a key;
+    replace with a model call in pass 3 and only that subset pays for it."""
+    pack_claims = getattr(app, "claims", []) or []
+    quant = [c for c in pack_claims if c.quantity and not c.negated and not c.third_party]
+    live = [a for a in app.artifacts if a.get("ok")]
+    who = f"{app.name or app.id}" + (f", based in {app.city}" if app.city else "")
+    what = (f"Submitted {len(app.artifacts)} link(s), {len(live)} of which resolve"
+            if app.artifacts else "Submitted no links")
+    claim = (f"Largest stated figure is {max(quant, key=lambda c: c.quantity).text}"
+             if quant else "States no quantitative outcomes")
+    return f"{who}. {what}. {claim}."
+
+
+def scaling_projection(triage_cfg: dict, sizes=(150, 1500, 15000)) -> list[dict]:
+    """What the cascade implies at larger N — computed from the SAME functions
+    the pipeline runs, not from a parallel formula.
+
+    An earlier version of this recomputed the budgets from `pass2_fraction` /
+    `pass3_fraction` keys that no longer exist, silently fell back to fractional
+    defaults, and reported dM/dN = 0.25 in the interface while the pipeline
+    itself was running the sublinear budget. A projection that does not call the
+    thing it projects is a decorative number.
+    """
+    from .triage import _cascade_budget, review_budget
+
+    out, prev = [], None
+    for n in sizes:
+        m1 = _cascade_budget(n, triage_cfg, "pass2", 20.0, 0.42, 80)
+        m2 = _cascade_budget(n, triage_cfg, "pass3", 8.0, 0.40, 40)
+        m = review_budget(n, triage_cfg)
+        row = {"N": n, "pass2_resolved": m1, "pass3_deep_read": min(m2, m1),
+               "human_attention_M": m, "human_fraction": round(m / n, 4)}
+        if prev:
+            row["dM_dN"] = round((m - prev[1]) / (n - prev[0]), 4)
+        out.append(row)
+        prev = (n, m)
+    return out

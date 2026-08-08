@@ -1,0 +1,343 @@
+# PROJECT.md — Exposure Batch Review Copilot
+
+Canonical high-level specification. Read this before modifying the project.
+It states product intent and the invariants that must survive any change. It is
+not an implementation guide — see "Relationship to other documentation" at the end.
+
+Statements below are marked **[current]** where they describe code that exists and
+runs today, and **[planned]** where they describe intent that is not yet built.
+
+---
+
+## 1. Product
+
+**What it is.** A local, human-in-the-loop review copilot for a selective builder
+community that admits a fixed-size batch (default 25 seats) from a pool of
+applications. It automates the evidence work around each application, structures
+reviewer judgement against a fixed rubric, surfaces uncertainty, and supports
+cohort-level rather than rank-level decisions. It is **not** an admissions
+algorithm.
+
+**Who it is for.** The small review committee running an Exposure admissions
+round — a handful of reviewers, not an ops department. It runs entirely on one
+machine (`python serve.py`, stdlib-only HTTP server on 127.0.0.1); no account,
+no upload, no telemetry.
+
+**The problem it solves.** Two problems in one pipeline:
+
+1. *Throughput.* Reading every claimed link, checking whether quantitative claims
+   are negated or belong to somebody else, and assembling a per-applicant dossier
+   is hours of clerical work. The constraint that matters is `dM/dN << 1`: the
+   number of applicants a human reviews must grow sublinearly in the number who
+   apply.
+2. *Composition.* The best 25 individuals are not the best batch of 25. Selecting
+   a *set* that covers ground requires a different objective from ranking, plus an
+   honest account of how much of the answer is modelling noise.
+
+**Intended workflow.** Load a CSV → machine triages and builds evidence dossiers →
+reviewer confirms or corrects proposed scores per applicant → the qualified set is
+established → the optimiser composes cohorts *inside* that set under perturbed
+assumptions → reviewer locks/excludes and decides. Every consequential judgement
+is made by a person; the machine's job is to make that judgement cheap and
+well-evidenced.
+
+---
+
+## 2. Core pipeline
+
+```
+   N  ──[A: cheap, high recall]──►  M  ──[B: human]──►  K  ──[C: composition]──►  25
+  all          triage             review           qualified                   seats
+```
+
+**Stage A — ingestion, evidence enrichment, triage.** [current]
+Loose-matched CSV ingestion (`ingest.py`); a three-pass cascade (`triage.py`)
+whose cost is `c1·N + c2·M1 + c3·M2` with `M1`, `M2` sublinear in `N`:
+
+- Pass 1, everyone: parsing, lexical features, deterministic claim extraction with
+  negation / third-party / duplicate flags (`claims.py`). No network, no model.
+- Pass 2, plausible head: link resolution and GitHub lookup (`enrich.py`), link
+  modality classification (`tier0.py`).
+- Pass 3, the uncertain band: the deep read. Currently a deterministic summariser
+  plus dossier assembly; this is the seam where an expensive model call belongs
+  [planned], and only this shrinking subset would pay for it.
+
+Triage emits `review_worthiness` and one of `advance` / `human_triage` / `hold` /
+`reject`. `reject` is reachable **only** from hard checkable rules (duplicate,
+spam pattern, empty submission) — never from a score. A sublinear review budget
+(`M = max(min, coef·N^exp)`) bounds human effort; everyone outside it is *held with
+a stated reason*, not dropped. `band_health` warns when a threshold has stopped
+firing. Tier 0 assigns no direction scores at all, by design.
+
+**Stage B — human review and independent qualification.** [current]
+`qualify.py` proposes a score per quality item with evidence, counter-evidence,
+matched anchor and an uncertainty value; `agency` and `reciprocity` are
+deliberately left unproposed because a keyword count would be confidently wrong
+exactly where it matters. The reviewer confirms or corrects. The output is the
+**qualified set**: applicants who clear the rubric gates (`min_claim_credibility`,
+`min_agency`, `min_quality`, `require_human_confirmation`) on their own merits.
+Nothing about the rest of the pool enters this decision. Dual-review sampling is
+stratified, and per-item model-vs-human disagreement is reported.
+
+**Stage C — cohort composition and robustness.** [current]
+`select.py` / `geometry.py` build the DPP objective; `robust.py` reruns selection
+under perturbed assumptions and reports inclusion probabilities, robust admits,
+composition-sensitive candidates, near misses and counterfactual swaps;
+`compare.py` puts quality-only / composition / robust-consensus / hand-picked
+cohorts side by side with a selection ratio.
+
+**Data flow.** Stage A writes onto the `Applicant` objects (`signals`,
+`artifacts`, `claims`, `triage_state`) and `research_pack`. Stage B writes
+`directions` and `quality` and flips `score_source` to `human`. Stage C reads
+**only** the qualified subset, as `X` (n × 8 direction scores) and `q` (quality
+scalar). Every score change is appended to a JSONL audit log with rubric, model
+and geometry versions (`store.py`). In the CLI, stage boundaries are files on
+disk (`review.csv`, `selection.json`, `report.html`), so a run can be stopped,
+edited by hand and resumed.
+
+**Two entry points exist today.** [current]
+`serve.py` + `pipeline.py` (the web reviewer workspace) implement Stage A/B/C as
+described above. `run.py` / `exposure-select run` (`cli.py`) implements an older,
+simpler Tier 0 → Tier 1 (LLM) → Tier 2 (review sheet) → Tier 3 (select) path that
+does **not** use `triage.py`, `qualify.py` or `robust.py`. See §5 for the
+invariant discrepancy this creates.
+
+---
+
+## 3. Core design principles
+
+1. **AI reduces clerical, research and repetitive review work** — resolving links,
+   extracting claims, assembling dossiers, pre-filling scores with citations.
+2. **Humans retain consequential admissions judgement.** Confirmation, not
+   blank-form scoring; the machine's proposal is a starting point.
+3. **Triage allocates reviewer attention; it does not determine admission.**
+   Rarity, novelty and atypicality are Stage C concepts and must never be used in
+   Stage A — filtering people out for being unusual is the inverse of the goal.
+4. **Learned triage scores cannot autonomously reject anyone.** `review_worthiness`
+   is not a calibrated probability and is never a rejection reason.
+5. **Qualification precedes composition optimisation.** Stage C runs strictly
+   inside the qualified set.
+6. **Diversity cannot make an unqualified applicant admissible.** Coverage earns a
+   *seat among the qualified*; it never earns qualification.
+7. **Evidence provenance stays traceable.** Every claim carries its context,
+   status and source; every score carries a citation; every change is appended to
+   an audit log with version stamps.
+8. **Uncertainty is surfaced, not hidden.** Inclusion probabilities instead of a
+   rank; accessibility separated from credibility; sensitivity, reliability and
+   ablation commands that can return an unflattering answer.
+
+---
+
+## 4. Mathematical architecture
+
+High level only; `geometry.py`, `select.py`, `robust.py` and `metric.py` carry the
+derivations and the reasons each step exists.
+
+- **Rubric representation.** Two instruments over genuinely different latent
+  variables. Eight *direction* items (engineering, applied AI, distribution,
+  commercial, product/design, domain, capital, organising) share one 0–4 scale
+  measuring how capability is *allocated*, never how much was achieved. Five
+  *quality* items (claim credibility, agency, outcome magnitude, shipping
+  velocity, reciprocity) are where achievement lives. Evidence *accessibility* is
+  deliberately not a quality item — it is a fact about an employer's
+  confidentiality posture, and gating on it would systematically penalise anyone
+  under an NDA.
+- **Quality construction.** Weighted **geometric** mean, so weakness in one item
+  cannot be bought off by strength elsewhere.
+- **Direction vs intensity.** Direction scores are read as a *composition* — only
+  proportions matter — so overall level cannot be counted twice as both direction
+  and quality. Closure discards total magnitude, which is real and is not in `q`,
+  so log-total is carried as an explicit extra coordinate.
+- **Compositional / ILR representation.** Zeros are replaced *multiplicatively* on
+  the already-closed composition (which keeps scale invariance exact; an additive
+  pseudocount breaks it), then mapped to Euclidean space by the isometric
+  log-ratio transform.
+- **Covariance shrinkage / whitening.** Coordinates are centred on the pool and
+  whitened under a Schäfer–Strimmer shrinkage estimate that shrinks correlations
+  (the halo signal) toward zero while leaving variances alone, with an eigenvalue
+  floor so no direction is amplified without bound.
+- **Soft normalisation.** `z / sqrt(c + ||z||²)` — monotone in norm and bounded —
+  so genuine outliers stay distinguishable from merely unusual profiles and
+  near-mean applicants stay near the origin. Can be disabled for ablation.
+- **Similarity kernel.** RBF over the embedded coordinates, bandwidth by median
+  heuristic plus a small ridge. Chosen over a linear Gram because the latter is
+  rank-limited and would make the objective degenerate at batch sizes above the
+  coordinate count.
+- **Quality-weighted DPP cohort construction.** `L = diag(q) K diag(q)`, maximised
+  greedily by incremental Cholesky, with optional partition-matroid quotas, locks
+  and exclusions. The greedy gain decomposes additively into a quality term and a
+  residual/novelty term, so every pick carries an explicit reason.
+- **Robustness perturbations.** Selection is rerun many times with reviewer scores
+  jittered within observed disagreement, anchor coding varied, kernel bandwidth
+  scaled, shrinkage intensity varied, and the intensity coordinate and soft
+  normalisation switched on and off. Output is `P(i ∈ S)` plus stability, seats
+  contested, and a consensus cohort. Locks and exclusions are honoured in every
+  run — reviewer decisions are not something to be uncertain about.
+- **Counterfactual cohort analysis.** For each boundary candidate: who they would
+  displace, the change in batch volume, coverage gained and lost, closest
+  substitutes, and change in faultline strength (the share of variance on the
+  strongest two-way split — aligned variety that would cleave the batch into two
+  non-interacting cliques).
+- **Interaction learning that exists but must not influence selection.**
+  `interactions.py` records member pairings and raw outcomes (with `assigned_by`
+  distinguishing curated from randomised), and asserts `USED_IN_SELECTION = False`.
+  `metric.py` can fit a PSD *productive-difference metric* with confound controls,
+  a permutation-gated held-out `R²` (returning the identity when the signal fails
+  validation), a nested specification test against a general bilinear pair model,
+  and a stratified randomisation plan. **No production code path passes a learned
+  metric into selection** — `select_batch` accepts `A_sqrt`, but nothing in
+  `pipeline.py`, `serve.py` or `cli.py` supplies it. Historical pairings are
+  confounded by whoever made the introductions; until a cycle of randomised
+  introductions exists, any fitted metric recovers organisers' priors.
+
+---
+
+## 5. Architectural invariants
+
+Future modifications must not violate these.
+
+1. **No probabilistic rejection.** Automatic `reject` comes only from hard,
+   checkable facts. Everything else is *held with a stated reason*.
+2. **Stage C sees only the qualified set.** There must be no code path by which an
+   unqualified applicant reaches the optimiser.
+3. **Composition never affects qualification.** Gates are computed from an
+   applicant's own scores; no pool-relative term may enter them.
+4. **No novelty, rarity or atypicality in Stage A.** Those quantities belong to
+   Stage C only.
+5. **Human confirmation before composition.** `require_human_confirmation` must be
+   enforced by the qualification check.
+6. **Direction items never encode achievement.** Scale, revenue, funding and
+   prestige raise `q`, never a direction score. The compositional/ILR treatment is
+   what enforces this structurally; do not replace it with something that reads
+   raw magnitudes.
+7. **Scale invariance of the direction embedding stays exact.** Zero replacement
+   is part of the geometry, not a numerical detail.
+8. **Accessibility is a routing signal, never a score.** Low accessibility routes
+   to manual verification; it must never lower quality.
+9. **Tier 0 assigns no direction scores.** Bag-of-words cannot read negation or
+   attribution.
+10. **The audit log is append-only and version-stamped.** Nothing is overwritten;
+    proposal, confirmation and override are three distinct recorded events.
+11. **Interaction outcomes do not touch selection.** `USED_IN_SELECTION` stays
+    `False`, and a learned metric stays out of production selection until
+    randomised pairing data exists. Outcomes are stored raw, never collapsed into
+    a single score at write time.
+12. **Stage C refuses rather than guesses.** If nobody has been scored, the
+    pipeline stops.
+13. **Local by default.** The server binds to 127.0.0.1; applicant data does not
+    leave the machine.
+
+**Known discrepancy — flagged, not resolved.** The CLI path
+(`cli.py`, around the `passes_gates` call) passes `bool(a.verified_artifacts)` as
+the `human_confirmed` argument. An applicant with live links is therefore treated
+as human-confirmed, so a CLI run with `ANTHROPIC_API_KEY` set and no review sheet
+can compose a batch from model-only scores. This violates invariant 5. The web
+path (`qualify.qualified_set`) enforces it correctly by checking
+`score_source == "human"`. Do not "fix" this silently as a side effect of other
+work — it is a real behavioural change to an admissions path and deserves its own
+decision record.
+
+---
+
+## 6. Current product priorities
+
+In order:
+
+1. Reviewer workspace UX
+2. Review-queue prioritisation
+3. Held-tail safety auditing (are we losing strong applicants in the held band?)
+4. Real application ingestion
+5. Retrospective Recall@M validation
+6. Reviewer-time measurement
+7. Cohort decision UX
+8. Real-data validation
+9. Outreach-ready deployment
+
+Items 3–6 and 8 currently have supporting machinery but no real-data results:
+`recall_check` exists and accepts a labelled `known_good` set [current], but no
+retrospective validation has been run [planned]; reviewer-time measurement is not
+instrumented [planned].
+
+---
+
+## 7. Non-goals
+
+- **Fully autonomous admissions.** Removing the human is not a future milestone;
+  it is out of scope. It also keeps the system outside fully-automated-decision
+  rules (GDPR Art. 22).
+- **Adding mathematical sophistication without demonstrated need.** Every step in
+  the geometry exists to fix a named defect. A new component needs a defect and a
+  measurement, not elegance.
+- **Optimising generic classification accuracy.** The metric that matters is
+  review recall at a bounded review budget, not precision or AUC on a
+  reconstructed label.
+- **Learning productive-difference metrics from insufficient or confounded data.**
+  Observational pairings recover organisers' priors. The fix is randomised
+  introductions, not a better estimator.
+- **Hiding model uncertainty behind deterministic rankings.** A single ordered
+  list of 25 implies precision the inputs do not support.
+
+---
+
+## 8. Success criteria
+
+The empirical quantities that will eventually decide whether this works. None have
+been measured on real data yet.
+
+- **Recall@M** — of applicants who should have been reviewed, the share inside the
+  review budget `M`. The primary Stage A metric; target ≳0.95, and a shortfall is
+  fixed by lowering `t_low`, not by arguing about precision.
+- **Strong-candidate miss rate** — how often a genuinely strong applicant lands in
+  the held tail. A miss is invisible and permanent; this is the safety number.
+- **Manual review fraction** — `M / N`, and its slope `dM/dN`. The scalability
+  claim is that the slope keeps falling as `N` grows.
+- **Minutes per reviewed applicant** — target on the order of 2–3 minutes against
+  a ~15-minute manual baseline. Currently an estimate, not a measurement.
+- **Total reviewer hours saved** per round, the product of the two above.
+- **Robustness of final cohort composition** — inclusion-probability stability,
+  cohort overlap under anchor recoding (`sensitivity`), inter-rater agreement
+  (`reliability`), and whether the composition cohort beats quality-only on
+  coverage and redundancy at the round's selection ratio (`compare`).
+
+Supporting checks that gate trust in the above: Krippendorff's α per item (below
+~0.667 the item is not measuring anything), halo PC1 variance share (above ~0.60
+the rubric is measuring reviewer impression), and modality balance (the evidence
+gate must not favour applicants whose work happens to live on a code host).
+
+---
+
+## 9. Relationship to other repository documentation
+
+- **PROJECT.md** (this file) — product intent, principles and invariants. The
+  document to read before changing anything.
+- **ARCHITECTURE.md** — implementation architecture: module responsibilities, data
+  structures, call graph. *Does not exist yet.* Until it does, the module
+  docstrings are the architecture documentation, and they are unusually detailed —
+  read `geometry.py`, `triage.py`, `qualify.py`, `robust.py`, `metric.py` and
+  `measurement.py` before modifying the mathematics.
+- **DECISIONS.md** — record of important architectural and product decisions and
+  what they replaced. *Does not exist yet.* The reasoning it should hold is
+  currently distributed across module docstrings and `rubric.yaml` comments.
+- **TODO.md** — current work in flight. *Does not exist yet.* Open items are listed
+  under "Still open" in README.md and in §6 above.
+- **README.md** — the user-facing setup and usage document: install, run, the
+  interface, validation commands. It stays user-facing; product intent belongs
+  here, not there.
+- **QUICKSTART.md** — the four-screen reviewer walkthrough.
+- **rubric.yaml** — the only file a reviewer should normally need to edit; its
+  comments carry the measurement rationale.
+
+**Known documentation discrepancies** (flagged, not silently corrected):
+
+- README.md's rubric section describes "four quality items — evidence
+  verifiability, outcome magnitude, shipping velocity, reciprocity". The rubric
+  has **five**: `claim_credibility`, `agency`, `outcome_magnitude`,
+  `shipping_velocity`, `reciprocity`. `evidence_verifiability` no longer exists —
+  a test asserts its absence — but stale references remain in `tier0.py`'s
+  docstring and in a dead branch of `rubric_score.py`.
+- README.md's install section says "52 tests"; the suite is **80** tests
+  (QUICKSTART.md is correct, and `python verify_install.py` reports 80/80 passing).
+- The repository root contains `exposure-batch-review-copilot/`, a byte-identical
+  packaged snapshot of the source tree, plus a `.zip`. **`src/`, `serve.py` and `rubric.yaml` at the
+  repository root are the live copy**; the nested directory is `pack.sh` output and
+  must not be edited.

@@ -1,0 +1,953 @@
+"""Every claim the modules make about themselves, pinned as a test.
+
+Run: python -m pytest tests/ -q      (or: python tests/test_all.py)
+"""
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if not (ROOT / "rubric.yaml").is_file() and (Path(__file__).parent / "rubric.yaml").is_file():
+    ROOT = Path(__file__).resolve().parent          # flattened archive
+sys.path.insert(0, str(ROOT))
+from _bootstrap import ensure_importable, resolve_asset  # noqa: E402
+
+ensure_importable(ROOT)
+SAMPLE = resolve_asset("sample_applications.csv", ROOT)
+
+from exposure_select.geometry import (  # noqa: E402
+    directions_to_coords, embed, helmert_basis, ilr, intensity, rbf_kernel,
+    scale_invariance_distortion, shrink_covariance, soft_normalize, to_composition)
+from exposure_select.ablation import (  # noqa: E402
+    analyse_blind_preferences, blind_comparison_sheet, soft_norm_ablation)
+from exposure_select.measurement import (  # noqa: E402
+    CODINGS, apply_coding, calibrate_anchors, coding_sensitivity,
+    coordinate_contributions)
+from exposure_select.metric import (  # noqa: E402
+    fit_productive_difference_metric, randomisation_plan, specification_test)
+from exposure_select.claims import (  # noqa: E402
+    STATUS_WEIGHT, accessibility, credibility, detect_contradictions,
+    detect_duplicates, extract_claims)
+from exposure_select.compare import build_standard_cohorts, compare_cohorts  # noqa: E402
+from exposure_select.interactions import Interaction, InteractionLog  # noqa: E402
+from exposure_select.pipeline import Pipeline, queues, scaling_projection  # noqa: E402
+from exposure_select.qualify import qualified_set  # noqa: E402
+from exposure_select.reliability import (  # noqa: E402
+    halo_diagnostic, icc, krippendorff_alpha)
+from exposure_select.robust import counterfactuals, robust_selection  # noqa: E402
+from exposure_select.store import AuditEvent, Store  # noqa: E402
+from exposure_select.triage import (  # noqa: E402
+    band_health, hard_reject, pass1_features, recall_check, review_budget, run_triage)
+from exposure_select.rubric import load_rubric  # noqa: E402
+from exposure_select.select import faultline_strength, greedy_map, select_batch  # noqa: E402
+from exposure_select.tier0 import classify_modality, extract_spans  # noqa: E402
+
+
+# --- geometry ---------------------------------------------------------------
+
+def test_scale_invariance_is_exact_at_production_defaults():
+    """v2 claimed the direction/quality separation was structural, but the
+    additive pseudocount broke it: ilr(cx + c0) != ilr(x + c0). The test that
+    'passed' used pseudocount=0, which is not what production ran."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    assert r.policy["zero_replacement"] == "multiplicative"
+    rng = np.random.default_rng(0)
+    X = rng.integers(0, 5, (200, 8)).astype(float)
+    kw = {"scheme": r.policy["zero_replacement"], "zero_frac": r.policy["zero_frac"]}
+    d = scale_invariance_distortion(X, 2.0, **kw)
+    assert d["max"] < 1e-9, f"not scale invariant: {d}"
+    for f in (0.5, 3.0, 7.5):
+        assert scale_invariance_distortion(X, f, **kw)["max"] < 1e-9
+
+
+def test_additive_scheme_is_measurably_distorted():
+    """Keep the failure mode visible rather than deleting the evidence."""
+    rng = np.random.default_rng(0)
+    X = rng.integers(0, 5, (200, 8)).astype(float)
+    d = scale_invariance_distortion(X, 2.0, scheme="additive", pseudocount=0.5)
+    assert d["median"] > 0.1 and d["relative_to_typical_spread"] > 0.1
+
+
+def test_intensity_is_preserved_where_closure_discards_it():
+    """(4,4,4,4) and (2,2,2,2) are the same DIRECTION — correct. But that
+    difference is real and is not in q, so it has to survive somewhere."""
+    hi = np.full((1, 8), 4.0)
+    lo = np.full((1, 8), 2.0)
+    assert np.allclose(directions_to_coords(hi, include_intensity=False),
+                       directions_to_coords(lo, include_intensity=False))
+    assert intensity(hi)[0] > intensity(lo)[0]
+    assert not np.allclose(directions_to_coords(hi), directions_to_coords(lo))
+
+
+def test_intensity_adds_exactly_one_coordinate():
+    rng = np.random.default_rng(1)
+    X = rng.integers(0, 5, (40, 8)).astype(float)
+    assert embed(X, include_intensity=False)["coords"].shape[1] == 7
+    assert embed(X, include_intensity=True)["coords"].shape[1] == 8
+
+
+def test_all_zero_profile_does_not_explode():
+    X = np.vstack([np.zeros(8), np.array([4., 0, 0, 0, 0, 0, 0, 0])])
+    assert np.isfinite(directions_to_coords(X)).all()
+
+
+def test_helmert_is_orthonormal_and_zero_sum():
+    V = helmert_basis(8)
+    assert np.allclose(V.T @ V, np.eye(7), atol=1e-12)
+    assert np.allclose(V.sum(axis=0), 0.0, atol=1e-12)
+
+
+def test_ilr_is_scale_invariant():
+    """The claim that direction and quality are separate rests on this: a
+    uniformly stronger applicant must occupy the SAME direction."""
+    X = np.array([[4, 4, 2, 2, 1, 1, 0, 0], [2, 2, 1, 1, .5, .5, 0, 0]], float)
+    Z = directions_to_coords(X, include_intensity=False)
+    assert np.allclose(Z[0], Z[1], atol=1e-12)
+
+
+def test_additive_scheme_still_raises_on_zero_pseudocount():
+    try:
+        to_composition(np.zeros((2, 8)), scheme="additive", pseudocount=0.0)
+    except ValueError as e:
+        assert "undefined at zero" in str(e)
+    else:
+        raise AssertionError("silently produced -inf instead of raising")
+
+
+def test_ilr_is_an_isometry_of_aitchison_distance():
+    rng = np.random.default_rng(0)
+    P = to_composition(rng.integers(0, 5, (8, 8)).astype(float))
+    Z = ilr(P)
+    for i in range(8):
+        for j in range(8):
+            la, lb = np.log(P[i]), np.log(P[j])
+            aitch = np.linalg.norm((la - la.mean()) - (lb - lb.mean()))
+            assert abs(aitch - np.linalg.norm(Z[i] - Z[j])) < 1e-10
+
+
+def test_shrinkage_intensity_falls_as_data_grows():
+    rng = np.random.default_rng(1)
+    A = rng.normal(size=(8, 8))
+    S = A @ A.T / 8
+    alphas = [shrink_covariance(rng.multivariate_normal(np.zeros(8), S, size=n))[1]
+              for n in (20, 100, 1000)]
+    assert alphas[0] > alphas[1] > alphas[2]
+    assert all(0.0 <= a <= 1.0 for a in alphas)
+
+
+def test_soft_normalisation_preserves_magnitude_ordering():
+    """The reported bug: hard normalisation mapped a barely-atypical applicant
+    and a genuine outlier to the same unit vector."""
+    z = np.array([[0.1, 0, 0], [4.0, 0, 0]])
+    zs, _ = soft_normalize(z, c=1.0)
+    n = np.linalg.norm(zs, axis=1)
+    assert n[0] < 0.2 < 0.9 < n[1] < 1.0
+    assert np.allclose(zs[0] / n[0], zs[1] / n[1])          # direction preserved
+
+
+def test_rbf_full_rank_where_linear_kernel_collapses():
+    rng = np.random.default_rng(2)
+    Z = rng.normal(size=(25, 7))
+    K, _ = rbf_kernel(Z)
+    assert np.linalg.matrix_rank(K) == 25
+    assert np.linalg.matrix_rank(Z @ Z.T) == 7
+    assert np.linalg.slogdet(K)[1] > -1e3
+
+
+def test_embed_is_deterministic_and_finite():
+    rng = np.random.default_rng(3)
+    X = rng.integers(0, 5, (60, 8)).astype(float)
+    a, b = embed(X), embed(X)
+    assert np.allclose(a["coords"], b["coords"])
+    assert np.isfinite(a["coords"]).all()
+
+
+# --- selection --------------------------------------------------------------
+
+def test_greedy_returns_exactly_k_with_duplicate_profiles():
+    """Near-duplicates drove residuals to zero and stranded greedy short of k."""
+    X = np.tile(np.array([[4., 0, 0, 0, 0, 0, 0, 0]]), (40, 1))
+    X[:20, 1] = 4.0
+    sel, _, _ = select_batch(X, np.full(40, 2.0), k=25)
+    assert len(sel) == 25 and len(set(sel)) == 25
+
+
+def test_gain_decomposes_additively():
+    rng = np.random.default_rng(4)
+    X = rng.integers(0, 5, (60, 8)).astype(float)
+    _, trace, _ = select_batch(X, rng.uniform(1, 4, 60), k=15)
+    for t in trace:
+        assert abs(t["gain"] - (t["quality_term"] + t["novelty_term"])) < 1e-9
+        assert t["novelty_term"] <= 1e-9
+        assert 0.0 < t["residual"] <= 1.0 + 1e-9
+
+
+def test_quotas_are_respected():
+    rng = np.random.default_rng(5)
+    X = rng.integers(0, 5, (80, 8)).astype(float)
+    g = np.array(["a"] * 40 + ["b"] * 40)
+    sel, _, _ = select_batch(X, rng.uniform(1, 4, 80), k=20, group=g, quota={"a": 5})
+    assert (g[sel] == "a").sum() <= 5
+
+
+def test_selection_beats_topk_on_coverage():
+    rng = np.random.default_rng(6)
+    arch = rng.choice(8, size=200, p=[.30, .30, .08, .08, .06, .06, .06, .06])
+    X = np.eye(8)[arch] * 4 + rng.uniform(0, 1.2, (200, 8))
+    q = rng.uniform(1, 4, 200)
+    sel, _, _ = select_batch(X, q, k=12)
+    topk = np.argsort(-q)[:12]
+    assert len(set(arch[sel])) >= len(set(arch[topk]))
+
+
+def test_faultline_detects_an_aligned_split():
+    a = np.tile([4, 4, 0, 0, 0, 0, 0, 0], (12, 1)).astype(float)
+    b = np.tile([0, 0, 0, 0, 4, 4, 0, 0], (12, 1)).astype(float)
+    split = faultline_strength(np.vstack([a, b]), list(range(24)))["fg"]
+    rng = np.random.default_rng(7)
+    mixed = faultline_strength(rng.integers(0, 5, (24, 8)).astype(float), list(range(24)))["fg"]
+    assert split > 0.7 and mixed < split
+
+
+def test_greedy_matches_brute_force_on_a_small_instance():
+    from itertools import combinations
+    rng = np.random.default_rng(8)
+    Z = rng.normal(size=(9, 4))
+    K, _ = rbf_kernel(Z)
+    q = rng.uniform(1, 3, 9)
+    L = (q[:, None] * q[None, :]) * K
+    sel, _ = greedy_map(L, 4)
+    got = np.linalg.slogdet(L[np.ix_(sel, sel)])[1]
+    best = max(np.linalg.slogdet(L[np.ix_(list(c), list(c))])[1]
+               for c in combinations(range(9), 4))
+    assert got >= best - 0.35          # greedy is near-optimal, not optimal
+
+
+# --- metric -----------------------------------------------------------------
+
+def _pairs(m, signal, seed, p=5):
+    rng = np.random.default_rng(seed)
+    Zi, Zj = rng.normal(size=(m, p)), rng.normal(size=(m, p))
+    qi, qj = rng.uniform(1, 4, m), rng.uniform(1, 4, m)
+    D = Zi - Zj
+    y = (2.0 * (qi + qj)
+         + signal * np.einsum("mp,pq,mq->m", D, np.diag([4., 4., .2, .2, .2]), D)
+         + rng.normal(0, 3, m))
+    return Zi, Zj, y, qi, qj
+
+
+def test_metric_returns_identity_on_pure_noise():
+    for seed in range(6):
+        Zi, Zj, y, qi, qj = _pairs(300, 0.0, seed)
+        out = fit_productive_difference_metric(Zi, Zj, y, qi, qj, n_perm=60, seed=seed)
+        assert not out["accepted"]
+        assert np.allclose(out["A"], np.eye(5))
+
+
+def test_metric_recovers_true_structure_with_enough_pairs():
+    Zi, Zj, y, qi, qj = _pairs(600, 0.5, 0)
+    out = fit_productive_difference_metric(Zi, Zj, y, qi, qj, n_perm=60)
+    assert out["accepted"] and out["p_value"] <= 0.05
+    d = np.diag(out["A"])
+    assert d[:2].mean() > 3 * d[2:].mean()
+
+
+def test_learned_distance_has_the_right_sign():
+    """The bug: synergy entered the Mahalanobis form as -2 x_i^T M x_j, so
+    complementary pairs became CLOSE, hence redundant, hence repelled."""
+    Zi, Zj, y, qi, qj = _pairs(600, 0.5, 1)
+    out = fit_productive_difference_metric(Zi, Zj, y, qi, qj, n_perm=60)
+    dist = np.linalg.norm(Zi @ out["A_sqrt"] - Zj @ out["A_sqrt"], axis=1)
+    assert np.corrcoef(dist, y - 2.0 * (qi + qj))[0, 1] > 0.3
+
+
+def test_metric_controls_for_quality():
+    """Quality-driven outcomes with no directional structure must not be
+    mistaken for complementarity."""
+    rng = np.random.default_rng(9)
+    m, p = 400, 5
+    Zi, Zj = rng.normal(size=(m, p)), rng.normal(size=(m, p))
+    qi, qj = rng.uniform(1, 4, m), rng.uniform(1, 4, m)
+    out = fit_productive_difference_metric(Zi, Zj, 5.0 * (qi + qj) + rng.normal(0, .5, m),
+                                     qi, qj, n_perm=60)
+    assert not out["accepted"]
+
+
+def test_randomisation_plan_is_disjoint_and_stratified():
+    rng = np.random.default_rng(10)
+    ids = [f"A{i}" for i in range(60)]
+    plan = randomisation_plan(ids, rng.normal(size=(60, 5)), frac=0.4, n_strata=4)
+    flat = [x for pair in plan for x in pair]
+    assert len(flat) == len(set(flat)) and plan
+
+
+def test_specification_test_accepts_a_true_difference_metric():
+    rng = np.random.default_rng(0)
+    m, p = 900, 4
+    Zi, Zj = rng.normal(size=(m, p)), rng.normal(size=(m, p))
+    qi, qj = rng.uniform(1, 4, m), rng.uniform(1, 4, m)
+    D = Zi - Zj
+    y = (2 * (qi + qj) + 0.5 * np.einsum("mp,pq,mq->m", D, np.diag([4., 4., .2, .2]), D)
+         + rng.normal(0, 2, m))
+    assert specification_test(Zi, Zj, y, qi, qj)["difference_metric_adequate"]
+
+
+def test_specification_test_detects_position_dependent_compatibility():
+    """The honest limit of a Mahalanobis form: 'builder + seller works,
+    seller + domain expert does not' is not a function of the difference."""
+    rng = np.random.default_rng(0)
+    m, p = 900, 4
+    Zi, Zj = rng.normal(size=(m, p)), rng.normal(size=(m, p))
+    qi, qj = rng.uniform(1, 4, m), rng.uniform(1, 4, m)
+    y = (2 * (qi + qj) + 3.0 * (Zi[:, 0] * Zj[:, 1] + Zi[:, 1] * Zj[:, 0])
+         + rng.normal(0, 2, m))
+    out = specification_test(Zi, Zj, y, qi, qj)
+    assert not out["difference_metric_adequate"] and out["gap"] > 0.2
+
+
+# --- measurement -------------------------------------------------------------
+
+def test_codings_are_monotone_and_pin_zero():
+    for name, vals in CODINGS.items():
+        assert vals[0] == 0, name
+        assert all(b > a for a, b in zip(vals, vals[1:])), name
+
+
+def test_coding_changes_the_geometry_which_is_the_whole_problem():
+    """The ordinal anchors are read as ratio-scale by the log-ratio geometry.
+    That is an assumption, and it is not free: recoding moves people."""
+    rng = np.random.default_rng(0)
+    X = np.clip(rng.integers(0, 5, (60, 8)), 0, 4).astype(float)
+    lin = directions_to_coords(X, coding="linear", include_intensity=False)
+    con = directions_to_coords(X, coding="convex", include_intensity=False)
+    assert not np.allclose(lin, con)
+
+
+def test_coding_preserves_ordering_within_an_applicant():
+    """Whatever the coding does to the geometry, it must not reorder anyone's
+    own directions — that would be a bug, not an assumption."""
+    rng = np.random.default_rng(1)
+    X = rng.integers(0, 5, (40, 8)).astype(float)
+    for name in CODINGS:
+        C = apply_coding(X, name)
+        for row_x, row_c in zip(X, C):
+            assert np.array_equal(np.argsort(np.argsort(row_x, kind="stable")),
+                                  np.argsort(np.argsort(row_c, kind="stable")))
+
+
+def test_sensitivity_reports_a_stable_core_and_a_verdict():
+    rng = np.random.default_rng(2)
+    r = load_rubric(ROOT / "rubric.yaml")
+    arch = rng.choice(8, size=90)
+    X = np.clip(np.eye(8)[arch] * 4 + rng.integers(0, 3, (90, 8)), 0, 4).astype(float)
+    qs = [{k: float(rng.integers(2, 5)) for k in r.quality_keys} for _ in range(90)]
+    out = coding_sensitivity(X, qs, r, k=20)
+    assert 0.0 <= out["min_overlap"] <= 1.0
+    assert set(out["stable_core"]) <= set(out["selected_by_coding"]["linear"])
+    assert out["verdict"]
+
+
+def test_anchor_calibration_recovers_a_known_spacing():
+    """Reviewers comparing anchor LABELS should let us estimate their spacing
+    rather than assuming 0,1,2,3,4."""
+    rng = np.random.default_rng(3)
+    true = np.array([0.0, 0.3, 0.7, 2.0, 4.0])          # strongly convex truth
+    comps = []
+    for _ in range(1200):
+        a, b = rng.choice(5, 2, replace=False)
+        p = 1 / (1 + np.exp(-(true[a] - true[b])))
+        comps.append((int(a), int(b), int(a) if rng.random() < p else int(b)))
+    out = calibrate_anchors(comps)
+    assert out["monotone"]
+    got = np.array(out["coding"])
+    assert np.corrcoef(got, true)[0, 1] > 0.95
+    assert got[3] - got[2] > got[1] - got[0]            # convexity recovered
+
+
+def test_intensity_influence_is_measured_not_asserted():
+    rng = np.random.default_rng(4)
+    X = np.clip(rng.integers(0, 5, (80, 8)), 0, 4).astype(float)
+    c = coordinate_contributions(X, q=rng.uniform(1.5, 4, 80), k=20)
+    assert c["variance_share_is_uninformative"] is True
+    assert 0.0 <= c["cohort_overlap_with_vs_without_intensity"] <= 1.0
+
+
+# --- reliability -------------------------------------------------------------
+
+def test_krippendorff_matches_a_hand_calculation():
+    """Units (1,1) and (1,2), levels {1,2}: o=[[2,1],[1,0]], n=4,
+    delta^2(1,2)=4, D_o=2, D_e=2, alpha=0."""
+    assert abs(krippendorff_alpha(np.array([[1, 1], [1, 2]], float), [1, 2])) < 1e-9
+
+
+def test_krippendorff_limits():
+    perfect = np.array([[1, 1], [2, 2], [3, 3], [4, 4], [0, 0]], float)
+    assert abs(krippendorff_alpha(perfect, [0, 1, 2, 3, 4]) - 1.0) < 1e-9
+    rng = np.random.default_rng(0)
+    rand = rng.integers(0, 5, (3000, 2)).astype(float)
+    assert abs(krippendorff_alpha(rand, [0, 1, 2, 3, 4])) < 0.05
+
+
+def test_krippendorff_ordinal_metric_ranks_near_above_far():
+    near = np.array([[1, 1], [2, 2], [3, 3], [4, 4], [0, 0], [2, 2]], float)
+    far = near.copy()
+    near[0, 1], far[0, 1] = 2, 4
+    assert (krippendorff_alpha(near, [0, 1, 2, 3, 4])
+            > krippendorff_alpha(far, [0, 1, 2, 3, 4]))
+
+
+def test_krippendorff_handles_missing_ratings():
+    R = np.array([[1, 1], [2, np.nan], [3, 3], [np.nan, 4], [0, 0]], float)
+    a = krippendorff_alpha(R, [0, 1, 2, 3, 4])
+    assert np.isfinite(a) and a > 0.9
+
+
+def test_icc_limits():
+    perfect = np.array([[1, 1], [2, 2], [3, 3], [4, 4], [0, 0]], float)
+    assert abs(icc(perfect)["icc_2_1"] - 1.0) < 1e-9
+    rng = np.random.default_rng(1)
+    assert abs(icc(rng.integers(0, 5, (500, 2)).astype(float))["icc_2_1"]) < 0.1
+
+
+def test_halo_detects_a_single_factor():
+    rng = np.random.default_rng(2)
+    independent = rng.integers(0, 5, (150, 8)).astype(float)
+    one_factor = np.clip(rng.normal(size=(150, 1)) + rng.normal(0, .25, (150, 8)) + 2, 0, 4)
+    assert halo_diagnostic(independent)["pc1_variance_share"] < 0.45
+    assert halo_diagnostic(one_factor)["pc1_variance_share"] > 0.6
+
+
+# --- ablation ----------------------------------------------------------------
+
+def test_ablation_compares_extreme_profile_retention():
+    rng = np.random.default_rng(5)
+    arch = rng.choice(8, size=120)
+    X = np.clip(np.eye(8)[arch] * 4 + rng.integers(0, 3, (120, 8)), 0, 4).astype(float)
+    out = soft_norm_ablation(X, rng.uniform(1.5, 4, 120), k=25)
+    for v in ("soft_normalised", "raw_whitened"):
+        assert 0.0 <= out[v]["extreme_retention"] <= 1.0
+        assert len(out[v]["selected"]) == 25
+    assert 0.0 <= out["overlap"] <= 1.0
+
+
+def test_blind_sheets_hide_the_mapping_and_the_key_recovers_it():
+    import json
+    import tempfile
+    from exposure_select.rubric import Applicant
+    r = load_rubric(ROOT / "rubric.yaml")
+    apps = [Applicant(id=f"A{i}", name=f"N{i}",
+                      directions={k: 2.0 for k in r.direction_keys}) for i in range(10)]
+    with tempfile.TemporaryDirectory() as d:
+        out = blind_comparison_sheet({"soft_normalised": [0, 1, 2],
+                                      "raw_whitened": [3, 4, 5]},
+                                     apps, r, d, ["r1", "r2"])
+        for path in out["sheets"]:
+            text = Path(path).read_text()
+            assert "soft_normalised" not in text and "raw_whitened" not in text
+        key = json.loads(Path(out["key"]).read_text())
+        votes = {rv: key[rv]["raw_whitened"] for rv in key}
+        res = analyse_blind_preferences(votes, out["key"])
+    assert res["votes"] == {"raw_whitened": 2}
+
+
+def test_small_panel_is_flagged_as_underpowered():
+    """3/3 unanimous cannot reach p<0.05. Returning a quiet null invites
+    someone to read a coin flip as a finding."""
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        key = Path(d) / "k.json"
+        key.write_text(json.dumps({f"r{i}": {"soft_normalised": "A",
+                                             "raw_whitened": "B"} for i in range(3)}))
+        res = analyse_blind_preferences({f"r{i}": "B" for i in range(3)}, key)
+    assert res["underpowered"] and res["smallest_achievable_p"] > 0.05
+    assert "at least 6 reviewers" in res["verdict"]
+
+
+# --- tier 0 -----------------------------------------------------------------
+
+def test_negation_is_flagged():
+    s = extract_spans("I have never had 10k users on anything I built.")
+    assert s and s[0]["negated"]
+
+
+def test_third_party_attribution_is_flagged():
+    s = extract_spans("Our competitor raised 10m ARR last year.")
+    assert s and s[0]["third_party"]
+
+
+def test_first_person_claim_is_not_flagged():
+    s = extract_spans("I grew my product to 12k users over eight months.")
+    assert s and not s[0]["negated"] and not s[0]["third_party"] and s[0]["first_person"]
+
+
+def test_modalities_are_distinguished():
+    assert classify_modality("https://github.com/x/y") == "code_host"
+    assert classify_modality("https://apps.apple.com/app/id1") == "app_store"
+    assert classify_modality("https://arxiv.org/abs/1") == "publication"
+    assert classify_modality("https://mysaas.io/pricing") == "live_product"
+
+
+# --- rubric -----------------------------------------------------------------
+
+def test_quality_is_non_compensatory():
+    """Weak verifiability must not be bought off with strong everything else."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    weak = {"claim_credibility": 0, "agency": 4, "outcome_magnitude": 4,
+            "shipping_velocity": 4, "reciprocity": 4}
+    even = {k: 2.4 for k in weak}
+    assert r.quality_scalar(weak) < r.quality_scalar(even)
+
+
+def test_rubric_direction_anchors_carry_no_achievement_language():
+    """Regression guard on the deepest defect of v1: direction anchors that
+    were achievement ladders, double-counting success into the geometry."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    banned = ["revenue", "mrr", "arr", "raised", "funding", "top-tier", "6-digit",
+              "7-digit", "stars", "backing", "institutional round"]
+    blob = " ".join(f"{s['question']} {s['looks_like']}" for s in r.directions.values())
+    blob += " " + " ".join(str(v) for v in r.direction_scale.values())
+    assert not [w for w in banned if w in blob.lower()]
+
+
+def test_unscored_quality_items_are_reported_not_guessed():
+    r = load_rubric(ROOT / "rubric.yaml")
+    assert set(r.unscored({"claim_credibility": 3, "shipping_velocity": 2})) == {
+        "agency", "outcome_magnitude", "reciprocity"}
+
+
+def test_review_sheet_routes_scores_to_the_right_instrument():
+    """Regression: destination was chosen by inspecting app.directions, which
+    Tier 0 now leaves empty, so every direction score landed in quality."""
+    import csv
+    import tempfile
+    from exposure_select.rubric import Applicant
+    from exposure_select.rubric_score import read_review_sheet, write_review_sheet
+
+    r = load_rubric(ROOT / "rubric.yaml")
+    app = Applicant(id="A1", quality={"claim_credibility": 2})
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "review.csv"
+        write_review_sheet([app], r, path)
+        rows = list(csv.DictReader(path.read_text().splitlines()))
+        for k in r.direction_keys:
+            rows[0][k] = "3"
+        for k in r.quality_keys:
+            rows[0][k] = "2"
+        with path.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        read_review_sheet([app], r, path)
+    assert set(app.directions) == set(r.direction_keys)
+    assert set(app.quality) == set(r.quality_keys)
+    assert all(v == 3 for v in app.directions.values())
+
+
+def test_review_sheet_survives_a_garbled_cell():
+    import csv
+    import tempfile
+    from exposure_select.rubric import Applicant
+    from exposure_select.rubric_score import read_review_sheet, write_review_sheet
+
+    r = load_rubric(ROOT / "rubric.yaml")
+    app = Applicant(id="A1")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "review.csv"
+        write_review_sheet([app], r, path)
+        rows = list(csv.DictReader(path.read_text().splitlines()))
+        rows[0][r.direction_keys[0]] = "n/a"
+        rows[0][r.direction_keys[1]] = "3"
+        with path.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        read_review_sheet([app], r, path)
+    assert app.directions[r.direction_keys[1]] == 3
+    assert any("could not read" in n for n in app.notes)
+
+
+# --- Stage A: evidence, triage, scalability ---------------------------------
+
+def _pipeline(offline=True, out=None):
+    import tempfile
+    r = load_rubric(ROOT / "rubric.yaml")
+    p = Pipeline(r, out_dir=out or tempfile.mkdtemp(), offline=offline)
+    p.load(SAMPLE)
+    p.stage_a()
+    return p, r
+
+
+def test_accessibility_never_penalises_credibility_below_a_floor():
+    """The NDA case, which is the whole reason accessibility and credibility are
+    separate fields. An applicant whose claims are all self-asserted and none
+    contradicted must land mid-scale, not near zero: absence of corroboration is
+    not evidence against."""
+    claims = extract_claims("I grew my product to 40k users and 12k MRR in 2025.")
+    for c in claims:
+        c.status = "self_asserted"
+    priv = credibility(claims, accessibility([], claims))
+    assert 1.5 <= priv["score"] <= 2.5, priv
+
+
+def test_low_accessibility_caps_credibility_rather_than_reducing_it():
+    """The ceiling has to actually bind — otherwise the split is decorative."""
+    claims = extract_claims("I grew my product to 40k users and 12k MRR in 2025.")
+    for c in claims:
+        c.status = "verified"
+        c.ownership_confidence = 1.0
+    arts = [{"url": "https://x.io", "ok": True, "modality": "live_product"},
+            {"url": "https://github.com/a/b", "ok": True, "modality": "code_host"},
+            {"url": "https://apps.apple.com/x", "ok": True, "modality": "app_store"}]
+    for c in claims:
+        c.supporting_sources = ["https://x.io"]
+    public = credibility(claims, accessibility(arts, claims))
+    private = credibility(claims, accessibility([], claims))
+    assert public["score"] > private["score"]
+    assert private["ceiling_applied"] == 2.5 and private["score"] == 2.5
+    assert public["score"] > 2.5, "verifiable work must be able to exceed the cap"
+
+
+def test_contradiction_outranks_every_other_signal():
+    claims = extract_claims("I grew my product to 40k users and 12k MRR in 2025.")
+    for c in claims:
+        c.status = "verified"
+    good = credibility(claims, accessibility([], claims))["score"]
+    claims[0].status = "contradicted"
+    bad = credibility(claims, accessibility([], claims))["score"]
+    assert bad <= 1.5 < good
+
+
+def test_low_accessibility_routes_to_manual_verification():
+    claims = extract_claims("We reached 20k users last year.")
+    acc = accessibility([], claims)
+    assert acc["band"] == "low" and acc["needs_manual_verification"]
+
+
+def test_contradiction_is_the_only_negative_evidence():
+    assert STATUS_WEIGHT["contradicted"] < 0
+    assert all(v >= 0 for k, v in STATUS_WEIGHT.items() if k != "contradicted")
+    assert STATUS_WEIGHT["self_asserted"] > 0, "saying a checkable thing is not nothing"
+
+
+def test_claims_flag_negation_and_third_party_attribution():
+    neg = extract_claims("I have never had 10k users on anything.")
+    third = extract_claims("Our competitor raised 10m ARR last year.")
+    mine = extract_claims("I grew my product to 12k users over eight months.")
+    assert neg and neg[0].negated and neg[0].status == "irrelevant"
+    assert third and third[0].third_party and third[0].ownership_confidence < 0.3
+    assert mine and not mine[0].negated and mine[0].ownership_confidence > 0.5
+
+
+def test_duplicate_claims_collapse():
+    c = extract_claims("I have 5k users. Elsewhere: I have 5k users.")
+    assert len(detect_duplicates(c)) < len(c)
+
+
+def test_contradiction_detection_flags_inconsistent_magnitudes():
+    c = extract_claims("We had 1k users in spring. We had 90k users in spring.")
+    assert detect_contradictions(c)
+
+
+def test_triage_rejects_only_on_checkable_facts():
+    """A probabilistic score must never end an application on its own."""
+    from exposure_select.rubric import Applicant
+    seen = set()
+    empty = Applicant(id="E")
+    assert hard_reject(pass1_features(empty, seen), empty)
+    weak = Applicant(id="W", text="I would like to join. " * 12,
+                     website="https://example.com")
+    assert hard_reject(pass1_features(weak, set()), weak) is None
+
+
+def test_review_budget_is_sublinear():
+    """The central scalability constraint: dM/dN << 1."""
+    cfg = load_rubric(ROOT / "rubric.yaml").triage
+    sizes = [150, 1500, 15000, 150000]
+    ms = [review_budget(n, cfg) for n in sizes]
+    assert ms == sorted(ms)
+    for i in range(1, len(sizes)):
+        dm_dn = (ms[i] - ms[i - 1]) / (sizes[i] - sizes[i - 1])
+        assert dm_dn < 0.15, f"dM/dN={dm_dn:.3f} at N={sizes[i]} is not << 1"
+    assert ms[-1] / sizes[-1] < 0.02
+
+
+def test_cascade_costs_less_than_uniform_processing():
+    p, _ = _pipeline()
+    f = p.funnel
+    assert f["pass3_deep_read"] <= f["pass2_resolved"] <= f["N"]
+    assert f["pass2_resolved"] + f["pass3_deep_read"] < 2 * f["N"]
+
+
+def test_stage_a_keeps_the_strong_applicants():
+    p, _ = _pipeline()
+    good = {a.id for a in p.apps if a.website and a.product_urls and len(a.text) > 260}
+    rc = recall_check(p.triage, good)
+    assert rc["recall"] is not None and rc["recall"] >= 0.95, rc
+
+
+def test_all_three_triage_bands_fire():
+    """An empty band is a silent miscalibration that looks like normal output."""
+    p, r = _pipeline()
+    assert p.funnel["band_health"]["ok"], p.funnel["band_health"]["warnings"]
+    for state in ("advance", "human_triage", "hold"):
+        assert p.funnel[state] > 0, f"{state} band never fires"
+
+
+def test_held_applicants_always_carry_a_reason():
+    p, _ = _pipeline()
+    for res in p.triage.values():
+        if res.state in ("hold", "reject"):
+            assert res.reason, f"{res.id} was set aside with no reason"
+
+
+# --- Stage B: qualification --------------------------------------------------
+
+def test_agency_and_reciprocity_are_never_machine_proposed():
+    p, r = _pipeline()
+    p.stage_b_propose()
+    pool = p.review_pool()
+    assert pool
+    for a in pool:
+        props = {x["item"]: x for x in a.signals["proposals"]}
+        assert props["agency"]["proposed"] is None
+        assert props["agency"]["source"] == "human_only"
+        assert props["reciprocity"]["proposed"] is None
+
+
+def test_accessibility_is_not_a_quality_item():
+    r = load_rubric(ROOT / "rubric.yaml")
+    assert "evidence_verifiability" not in r.quality_keys
+    assert "claim_credibility" in r.quality_keys and "agency" in r.quality_keys
+    blob = " ".join(str(v) for v in r.policy["gates"])
+    assert "accessib" not in blob.lower()
+
+
+def test_qualification_ignores_composition_entirely():
+    """Whether someone is admissible must not depend on the rest of the pool."""
+    p, r = _pipeline()
+    p.stage_b_propose()
+    pool = p.review_pool()
+    rows = [{"id": a.id, "directions": {k: 2.0 for k in r.direction_keys},
+             "quality": {k: 3.0 for k in r.quality_keys}} for a in pool]
+    p.apply_scores(rows, "t")
+    full = qualified_set(pool, r)["n_qualified"]
+    half = qualified_set(pool[: len(pool) // 2], r)["n_qualified"]
+    assert half == len(pool) // 2 and full == len(pool)
+
+
+def test_unscored_applicants_cannot_qualify():
+    p, r = _pipeline()
+    p.stage_b_propose()
+    res = qualified_set(p.review_pool(), r)
+    assert res["n_qualified"] == 0
+    assert all("unscored" in " ".join(b["reasons"]) or b["reasons"]
+               for b in res["blocked"])
+
+
+# --- Stage C: robustness, locks, comparison ----------------------------------
+
+def _scored_pipeline(seed=5):
+    import random as _r
+    p, r = _pipeline()
+    p.stage_b_propose()
+    pool = p.review_pool()
+    dk = r.direction_keys
+    rows = []
+    for i, a in enumerate(pool):
+        g = _r.Random(seed * 1000 + i)
+        prim = g.choice(range(len(dk)))
+        rows.append({"id": a.id,
+                     "directions": {k: (4 if j == prim else g.choice([0, 0, 1, 2]))
+                                    for j, k in enumerate(dk)},
+                     "quality": {k: g.choice([2, 3, 3, 4]) for k in r.quality_keys}})
+    p.apply_scores(rows, "t")
+    return p, r
+
+
+def test_stage_c_runs_only_inside_the_qualified_set():
+    p, r = _scored_pipeline()
+    res = p.stage_c(k=10, n_runs=20)
+    qual = {a.id for a in qualified_set(p.review_pool(), r)["qualified"]}
+    assert set(res["selected"]) <= qual
+    assert set(res["ids"]) == qual
+
+
+def test_inclusion_probabilities_are_probabilities():
+    p, _ = _scored_pipeline()
+    res = p.stage_c(k=12, n_runs=30)
+    v = list(res["inclusion_probability"].values())
+    assert v and all(0.0 <= x <= 1.0 for x in v)
+    g = res["groups"]
+    ids = {r["id"] for r in g["robust_admits"]} | \
+          {r["id"] for r in g["composition_sensitive"]} | \
+          {r["id"] for r in g["near_misses"]}
+    assert ids <= set(res["ids"])
+
+
+def test_locks_and_exclusions_are_honoured_under_perturbation():
+    p, _ = _scored_pipeline()
+    base = p.stage_c(k=12, n_runs=20)
+    lock, excl = base["selected"][:3], [base["selected"][4]]
+    res = p.stage_c(k=12, n_runs=20, locked=lock, excluded=excl)
+    assert all(x in res["selected"] for x in lock)
+    assert all(x not in res["selected"] for x in excl)
+    assert all(res["inclusion_probability"][x] == 1.0 for x in lock)
+    assert all(res["inclusion_probability"][x] == 0.0 for x in excl)
+
+
+def test_counterfactuals_name_a_displacement_and_a_consequence():
+    p, _ = _scored_pipeline()
+    res = p.stage_c(k=12, n_runs=20)
+    for c in res["counterfactuals"][:5]:
+        assert c["would_displace_id"] in res["selected"]
+        assert c["candidate_id"] not in res["selected"]
+        assert c["explanation"] and "delta_logdet" in c
+
+
+def test_comparison_reports_selection_ratio_with_its_verdict():
+    """Blaming the optimiser for a property of how selective the round is
+    would be a wrong conclusion drawn from a correct number."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    rng = np.random.default_rng(1)
+    n = 200
+    arch = rng.choice(8, size=n, p=[.30, .34, .07, .07, .06, .06, .05, .05])
+    X = np.clip(np.eye(8)[arch] * 4 + rng.integers(0, 3, (n, 8)), 0, 4).astype(float)
+    q = rng.uniform(1.6, 3.8, n)
+    rob = robust_selection(X, q, r, k=25, n_runs=20)
+    cmp = compare_cohorts(X, q, r, build_standard_cohorts(X, q, r, 25, rob))
+    assert cmp["selection_ratio"] < 0.2
+    assert (cmp["cohorts"]["composition"]["directions_covered_at_3"]
+            >= cmp["cohorts"]["quality_only"]["directions_covered_at_3"])
+    assert "selection ratio" in cmp["verdict"]
+
+
+# --- audit, versioning, interactions ----------------------------------------
+
+def test_audit_never_overwrites_and_separates_confirm_from_override():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        s = Store(d)
+        s.record_score_change("A1", "agency", None, 3, 3, "onur")      # confirm
+        s.record_score_change("A1", "agency", 3, 3, 2, "cem", "unclear")  # override
+        s.record_score_change("A1", "reciprocity", None, None, 4, "cem")  # no proposal
+        h = s.history("A1")
+        assert len(h) == 3 and [e["action"] for e in h] == ["confirm", "override", "score"]
+        assert s.override_rate()["override_rate"] == 0.5
+        assert all(e["versions"]["rubric_version"] for e in h)
+
+
+def test_interactions_are_recorded_but_never_used_in_selection():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        log = InteractionLog(d)
+        log.record(Interaction("A", "B", assigned_by="randomised",
+                               outcomes={"meeting_occurred": True}))
+        assert InteractionLog.USED_IN_SELECTION is False
+        assert not log.readiness()["ready_to_learn_a_metric"]
+        assert log.readiness()["blocker"]
+        try:
+            log.record(Interaction("A", "C", outcomes={"vibes": 5}))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted an unknown outcome field")
+    import exposure_select.select as sel
+    import exposure_select.robust as rb
+    for mod in (sel, rb):
+        assert "interactions" not in open(mod.__file__).read()
+
+
+def test_queues_partition_work_without_browsing_the_pool():
+    p, _ = _scored_pipeline()
+    rows = p.table()
+    qs = queues(rows)
+    assert qs["qualified"] and set(qs["qualified"]) <= {r["id"] for r in rows}
+    assert not (set(qs["ambiguous_triage"]) & set(qs["low_priority_hold"]))
+
+
+def test_scaling_projection_shape():
+    cfg = load_rubric(ROOT / "rubric.yaml").triage
+    rows = scaling_projection(cfg, sizes=(150, 1500, 15000))
+    assert [r["human_attention_M"] for r in rows] == sorted(
+        r["human_attention_M"] for r in rows)
+    assert rows[-1]["human_fraction"] < rows[0]["human_fraction"]
+    assert all(r.get("dM_dN", 0) < 0.15 for r in rows[1:])
+
+
+# --- end to end -------------------------------------------------------------
+
+def test_package_imports_from_a_flattened_archive():
+    """The archive that reached the reviewer had modules at the root with no
+    src/exposure_select/, so `python test_all.py` died on import. Ship-blocking
+    even though nothing was wrong with the code."""
+    import shutil
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        flat = Path(d)
+        # Source the module list from _bootstrap rather than duplicating it —
+        # this test failed once because the copy went stale when three modules
+        # were added, which is the same class of bug it exists to catch.
+        from _bootstrap import MODULES
+        pkg = ROOT / "src" / "exposure_select"
+        srcs = (list(pkg.glob("*.py")) if pkg.is_dir()
+                else [ROOT / f"{m}.py" for m in MODULES])
+        for f in srcs:
+            if f.is_file() and f.name not in ("__init__.py", "__main__.py"):
+                shutil.copy2(f, flat / f.name)
+        shutil.copy2(ROOT / "_bootstrap.py", flat / "_bootstrap.py")
+        shutil.copy2(ROOT / "rubric.yaml", flat / "rubric.yaml")
+        shutil.copy2(SAMPLE, flat / SAMPLE.name)
+        r = subprocess.run(
+            [sys.executable, "-c",
+             "import sys;sys.path.insert(0,'.');from _bootstrap import ensure_importable;"
+             "print(ensure_importable('.'));import exposure_select.select as s;"
+             "print('OK', hasattr(s,'select_batch'))"],
+            capture_output=True, text=True, cwd=flat)
+    assert r.returncode == 0 and "OK True" in r.stdout, r.stderr
+
+
+def test_web_server_imports_and_routes_are_wired():
+    """The interface is what a non-engineer actually touches, so a broken import
+    there is a total failure however good the library underneath is."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_serve", ROOT / "serve.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for route in ("/api/config", "/api/load", "/api/applicant", "/api/score",
+                  "/api/queue", "/api/compose", "/api/dashboard", "/api/audit",
+                  "/api/reliability", "/api/interaction"):
+        assert route in mod.ROUTES and callable(mod.ROUTES[route])
+    assert (ROOT / "web" / "index.html").is_file()
+
+
+def test_cli_refuses_to_fabricate_directions():
+    """With no model and no review sheet there are no directions. The pipeline
+    must stop and say so rather than compose a batch out of nothing."""
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        r = subprocess.run([sys.executable, str(ROOT / "run.py"), "run",
+                            str(SAMPLE),
+                            "--offline", "--no-llm", "-o", d],
+                           capture_output=True, text=True, cwd=ROOT,
+                           env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert r.returncode == 2, f"expected exit 2, got {r.returncode}: {r.stderr[-400:]}"
+    assert "does not produce them by design" in r.stderr
+
+
+if __name__ == "__main__":
+    fns = [(n, f) for n, f in sorted(globals().items())
+           if n.startswith("test_") and callable(f)]
+    bad = 0
+    for name, fn in fns:
+        try:
+            fn()
+            print(f"  PASS  {name}")
+        except Exception as e:
+            bad += 1
+            print(f"  FAIL  {name}: {type(e).__name__}: {e}")
+    print(f"\n{len(fns)-bad}/{len(fns)} passed")
+    raise SystemExit(1 if bad else 0)

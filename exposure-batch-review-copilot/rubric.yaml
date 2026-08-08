@@ -1,0 +1,259 @@
+# ---------------------------------------------------------------------------
+# rubric.yaml — the only file you should need to edit.
+#
+# Two instruments measuring two genuinely different latent variables:
+#
+#   directions  -> HOW A PERSON'S CAPABILITY IS ALLOCATED.
+#                  Read as: how central is this to what they actually do?
+#                  NOT: how much have they achieved in it?
+#   quality     -> HOW GOOD THEY ARE. Achievement lives here, and only here.
+#
+# The previous version got this wrong. Its direction anchors were achievement
+# ladders — capital_access ran "no exposure -> top-tier backing", monetization
+# ran "nothing -> six figures". So an accomplished applicant scored high on
+# quality AND landed at a distinctive point in direction space, and the same
+# success was counted twice. The separation was asserted in the comments and
+# contradicted by the anchors.
+#
+# Direction scores are treated as a COMPOSITION downstream: only their
+# relative proportions matter. (4,4,4,4,1,1,1,1) and (1,1,1,1,0.25,...) are
+# the same direction. That difference is quality, and quality is q. This is
+# what makes the separation real rather than declared.
+#
+# Anchors are behavioural and describe an artifact you could click on. Five
+# levels because human raters do not reliably resolve more.
+# ---------------------------------------------------------------------------
+
+version: 2
+
+# Shared meaning of the 0-4 scale for EVERY direction item. Each item then
+# says what "doing this" concretely looks like. Note that no level mentions
+# scale, revenue, funding, or prestige — those belong to quality.
+direction_scale:
+  0: Not part of how this person works at all.
+  1: Peripheral. Touches it occasionally, usually because something forced them to.
+  2: A real part of their practice. They choose to work this way sometimes.
+  3: A primary mode. Much of their work runs through this.
+  4: The defining thing they do. Remove it and you would not recognise them.
+
+directions:
+
+  engineering:
+    label: Engineering orientation
+    question: How much of their work is building software systems themselves?
+    looks_like: Writes and maintains code. Reasons about architecture, data
+      models, failure modes. Reaches for an implementation when stuck.
+
+  applied_ai:
+    label: AI orientation
+    question: How much of their work is model craft rather than model consumption?
+    looks_like: Evaluates model behaviour, designs prompts or harnesses as
+      artifacts, fine-tunes, builds retrieval or agent systems, measures them.
+
+  distribution:
+    label: Distribution orientation
+    question: How much of their work is getting a thing in front of people?
+    looks_like: Writes for an audience, runs campaigns, thinks in funnels and
+      channels, treats attention as a system to be engineered.
+
+  commercial:
+    label: Commercial orientation
+    question: How much of their work is exchange — pricing, selling, closing?
+    looks_like: Talks to buyers, sets prices, negotiates, runs a pipeline,
+      structures deals. Comfortable asking for money.
+
+  product_design:
+    label: Product and design orientation
+    question: How much of their work is deciding what the thing should be?
+    looks_like: Sits with users, cuts scope, iterates on interface, holds an
+      opinion about form. Judges by feel as well as by metric.
+
+  domain:
+    label: Domain orientation
+    question: How much of their work depends on knowing one field deeply?
+    looks_like: Operates inside a specific vertical's constraints — clinical,
+      legal, industrial, financial. Knows what outsiders get wrong.
+
+  capital:
+    label: Capital orientation
+    question: How much of their work is about how ventures get financed?
+    looks_like: Evaluates companies, structures rounds, reads cap tables,
+      maintains investor relationships, thinks in terms of portfolios.
+
+  organising:
+    label: Organising orientation
+    question: How much of their work is making groups of people function?
+    looks_like: Recruits, coordinates, runs cadence, resolves conflict,
+      builds institutions rather than only artifacts.
+
+quality:
+
+  # NOTE: evidence ACCESSIBILITY is deliberately NOT a quality item. Whether a
+  # person's work is publicly inspectable is a fact about their employer's
+  # confidentiality posture, not about them. Scoring it as quality quietly
+  # penalises everyone who spent three years inside a company that ships
+  # nothing publicly — a selection bias, not a standard. Accessibility is
+  # carried separately as a ROUTING signal (see claims.py): low accessibility
+  # with plausible claims means "send to manual verification", never "1 of 4".
+
+  claim_credibility:
+    label: Claim credibility
+    question: How much of what they claim do you actually believe?
+    anchors:
+      0: Material claims are contradicted, or there is nothing to believe.
+      1: Everything rests on self-assertion with no corroboration of any kind.
+      2: Some material claims are corroborated; the largest ones are not.
+      3: Most material claims are corroborated, publicly or by verification.
+      4: Every material claim is corroborated and nothing contradicts them.
+
+  agency:
+    label: Builder agency
+    question: Do they originate work, or execute work somebody else defined?
+    anchors:
+      0: Primarily executes assigned work.
+      1: Occasional independent initiative inside someone else's frame.
+      2: Repeatedly initiates bounded projects of their own.
+      3: Independently converts ambiguity into substantial artifacts or outcomes.
+      4: Repeated evidence of originating and driving difficult products, projects,
+        organisations, audiences, transactions or systems with no externally
+        defined mandate.
+
+  outcome_magnitude:
+    label: Outcome magnitude
+    question: How big is the largest thing they actually achieved?
+    anchors:
+      0: Nothing shipped.
+      1: Shipped, no users.
+      2: Real users, or a real paying client.
+      3: Meaningful traction in at least one direction.
+      4: Meets or exceeds a published archetype bar for their kind of work.
+
+  shipping_velocity:
+    label: Shipping velocity
+    question: How often does something new appear?
+    anchors:
+      0: Nothing in the last twelve months.
+      1: One artifact in the last year.
+      2: Something every few months.
+      3: Multiple artifacts per quarter.
+      4: Continuous, visible, sustained output.
+
+  reciprocity:
+    label: Reciprocity
+    question: Do they give to a group without being asked?
+    anchors:
+      0: Framing is purely extractive — what can this network do for me.
+      1: Willing to participate when convenient.
+      2: Has helped peers informally.
+      3: Sustained unpaid contribution — maintenance, teaching, organising.
+      4: Has built and carried a group at real personal cost.
+
+# --------------------------------------------------------------------------
+policy:
+  # Weighted GEOMETRIC mean, not arithmetic. An arithmetic mean lets strong
+  # velocity and reciprocity buy off weak verifiability, which contradicts the
+  # claim that unverified evidence undermines everything else. A geometric
+  # mean makes extreme weakness in any single item hard to compensate away.
+  # (Same reasoning the UN Human Development Index switched on in 2010.)
+  quality_aggregation: geometric
+  quality_weights:
+    agency: 0.30                    # the universal desideratum carries the most weight
+    claim_credibility: 0.25
+    outcome_magnitude: 0.20
+    shipping_velocity: 0.13
+    reciprocity: 0.12
+
+  # Stage B qualification gates. Direction-neutral by construction: whether
+  # someone belongs in the pool must not depend on what the rest of the pool
+  # looks like. The optimiser never rescues a weak applicant for being rare.
+  gates:
+    min_claim_credibility: 2
+    min_agency: 2
+    min_quality: 1.5
+    require_human_confirmation: true
+
+  batch_size: 25
+  sigma: null                       # null = median heuristic
+  shrinkage_alpha: null             # null = Schäfer-Strimmer analytic intensity
+  soft_norm_c: null                 # null = median squared norm
+
+  # Zero replacement is part of the geometry, not a detail. "multiplicative"
+  # keeps scale invariance EXACT; "additive" (the old default) breaks it —
+  # measured at ~28% of typical between-applicant spread on an 8-item rubric.
+  zero_replacement: multiplicative
+  zero_frac: 0.5
+
+  # HOW THE ORDINAL ANCHORS BECOME NUMBERS.
+  # The anchors are ordered CATEGORIES. The log-ratio geometry reads them as a
+  # ratio scale — coding them 0,1,2,3,4 asserts that "defining" is exactly twice
+  # "a real part" in the same multiplicative sense that "a real part" is twice
+  # "peripheral". Nothing in the anchors establishes that. It is a working
+  # approximation, and `exposure-select sensitivity` measures what it costs you.
+  # Options: linear, convex, concave, wide_zero, threshold, or an explicit list
+  # of 5 increasing values (e.g. from measurement.calibrate_anchors).
+  coding: linear
+
+  # Carry log-total capability as a ninth coordinate. Closure deliberately
+  # makes (4,4,4,4) and (2,2,2,2) the same DIRECTION — correct, they are
+  # allocated identically — but that difference is real and is not captured by
+  # q either, since verifiability, magnitude, velocity and reciprocity say
+  # nothing about how broadly capable someone is. Three quantities, not two:
+  # quality q, composition z, intensity b.
+  include_intensity: true
+  quotas: {}               # e.g. {applied_ai: 10} caps picks with that top direction
+
+  # With ~150 applications for 25 places this is a review-efficiency problem,
+  # not a ranking problem. Everyone who clears the evidence gate goes to
+  # rubric scoring. Set an integer only if the pool grows past a few hundred.
+  tier0_shortlist: null
+
+# --------------------------------------------------------------------------
+# Stage A — triage. Thresholds are visible and configurable on purpose: they
+# are placeholders until enough historical Exposure decisions exist to
+# calibrate them from data (see triage.fit_triage).
+triage:
+  t_high: 0.62                      # >= t_high -> advance automatically
+  t_low: 0.18                       # <  t_low  -> low priority. Never a silent reject.
+  # Asymmetric by design. A false positive costs a few minutes of reading. A
+  # false negative loses someone who should have been in the batch, and nobody
+  # ever finds out. Keep t_low low.
+  weights:
+    form_completeness: 0.8
+    has_resolvable_links: 1.1
+    artifact_breadth: 0.9
+    quantified_claims: 0.7
+    agency_language: 1.0
+    recent_activity: 0.8
+    spam_signals: -2.5
+    duplicate: -3.0
+  bias: -1.6                        # calibrated so all three bands actually fire
+                                    # on a realistic pool; see triage.band_health
+  # HUMAN REVIEW BUDGET — the mechanism that makes the funnel scale.
+  # M = max(review_budget_min, coef * N^exponent). Thresholds alone do not
+  # bound human effort: double the pool and the ambiguous band roughly doubles
+  # with it. A sublinear budget is what delivers dM/dN << 1. Everything outside
+  # it is HELD with a stated reason, never silently rejected.
+  #   150 -> 60,  1500 -> ~149,  15000 -> ~374
+  review_budget_min: 60
+  review_budget_coef: 8.0
+  review_budget_exponent: 0.40
+
+  # Cascade budgets, same sublinear shape. Pass 2 resolves links, pass 3 reads
+  # deeply. Cost is c1*N + c2*M1 + c3*M2, which only helps if M1 and M2 are
+  # sublinear in N — a fixed fraction of N would defeat the entire point.
+  pass2_coef: 20.0
+  pass2_exponent: 0.42
+  pass2_min: 80
+  pass3_coef: 8.0
+  pass3_exponent: 0.40
+  pass3_min: 40
+
+# Stage C — robustness. The optimiser is rerun under perturbed assumptions and
+# reported as inclusion probabilities, never as one deterministic answer.
+robustness:
+  n_runs: 200
+  score_jitter: 0.5                 # reviewer disagreement, in rubric points
+  bandwidth_multipliers: [0.6, 0.8, 1.0, 1.25, 1.5]
+  codings: [linear, convex, concave, wide_zero]
+  robust_admit: 0.85
+  near_miss_floor: 0.10

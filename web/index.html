@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Exposure Batch Review Copilot</title>
+<style>
+:root{--ink:#16161a;--mut:#6b6a64;--line:#e4e2da;--bg:#faf9f5;--card:#fff;
+ --acc:#0f6e56;--acc2:#e1f5ee;--warn:#993c1d;--warnbg:#faece7;--amb:#8a6d1f;--ambbg:#fbf3dd}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14.5px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,sans-serif}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;align-items:baseline;gap:14px;position:sticky;top:0;z-index:30}
+header b{font-size:16px}header span{color:var(--mut);font-size:12.5px}
+nav{display:flex;gap:2px;padding:0 24px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:49px;z-index:29;overflow-x:auto}
+nav button{background:none;border:none;padding:10px 14px;font:inherit;font-size:13.5px;color:var(--mut);cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+nav button.on{color:var(--ink);border-bottom-color:var(--acc);font-weight:600}
+nav button:disabled{opacity:.38;cursor:not-allowed}
+main{max-width:1340px;margin:0 auto;padding:22px 24px 70px}
+section{display:none}section.on{display:block}
+h2{font-size:18px;margin:0 0 5px}h3{font-size:15px;margin:0 0 7px}
+p.lead{color:var(--mut);margin:0 0 16px;max-width:76ch}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+button.go{background:var(--acc);color:#fff;border:none;border-radius:7px;padding:8px 15px;font:inherit;font-weight:500;cursor:pointer}
+button.go:disabled{background:#b9b7ae;cursor:not-allowed}
+button.alt{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:7px 13px;font:inherit;cursor:pointer}
+button.alt.on{background:var(--acc2);border-color:var(--acc);color:var(--acc);font-weight:600}
+button.mini{border:1px solid var(--line);background:var(--card);border-radius:5px;padding:2px 8px;font:inherit;font-size:12px;cursor:pointer}
+button.mini.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+input,select,textarea{font:inherit;padding:6px 9px;border:1px solid var(--line);border-radius:6px;background:var(--card)}
+label{font-size:12.5px;color:var(--mut);display:block;margin-bottom:3px}
+table{width:100%;border-collapse:collapse;font-size:12.8px}
+th,td{padding:6px 8px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);background:#f4f2ec;position:sticky;top:0;z-index:2;cursor:pointer}
+tr.sel{background:var(--acc2)}
+.scroll{max-height:64vh;overflow:auto;border:1px solid var(--line);border-radius:9px;background:var(--card)}
+.stats{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:10px 13px;min-width:104px}
+.stat b{display:block;font-size:21px}.stat span{font-size:11px;color:var(--mut)}
+.tag{display:inline-block;background:#f1efe8;color:var(--mut);border-radius:20px;padding:0 7px;font-size:11px;margin:0 3px 2px 0}
+.tag.hot{background:var(--acc2);color:var(--acc)}.tag.bad{background:var(--warnbg);color:var(--warn)}
+.tag.amb{background:var(--ambbg);color:var(--amb)}
+.note{background:var(--warnbg);border-left:3px solid var(--warn);padding:9px 13px;margin:10px 0;font-size:13px}
+.ok{background:var(--acc2);border-left:3px solid var(--acc);padding:9px 13px;margin:10px 0;font-size:13px}
+.amb{background:var(--ambbg);border-left:3px solid var(--amb);padding:9px 13px;margin:10px 0;font-size:13px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+.bar{height:6px;background:var(--line);border-radius:4px;min-width:52px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--acc)}
+.bar.amber i{background:var(--amb)}.bar.red i{background:var(--warn)}
+.hint{font-size:12px;color:var(--mut)}
+.row{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-bottom:10px}
+.grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,380px);gap:14px}
+.funnel{display:flex;align-items:stretch;gap:0;margin-bottom:14px}
+.fstep{flex:1;background:var(--card);border:1px solid var(--line);padding:11px 13px;position:relative}
+.fstep:first-child{border-radius:9px 0 0 9px}.fstep:last-child{border-radius:0 9px 9px 0}
+.fstep b{display:block;font-size:22px}.fstep span{font-size:11px;color:var(--mut)}
+.fstep em{font-size:11px;color:var(--acc);font-style:normal;font-weight:600}
+details{margin-top:6px}summary{cursor:pointer;font-size:12.5px;color:var(--acc)}
+a{color:#185fa5}
+.sc{width:38px;padding:2px;text-align:center;font-size:12.5px;border:1px solid var(--line);border-radius:4px}
+.sc.empty{background:#fdf6f3;border-color:#e8c3b3}
+.prop{border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:8px;background:var(--card)}
+.prop h4{margin:0 0 3px;font-size:13.5px}
+.filters{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:9px}
+</style></head><body>
+
+<header><b>Exposure Batch Review Copilot</b>
+<span>automate the evidence work · structure human judgment · surface uncertainty — the committee stays human</span></header>
+<nav>
+  <button data-t="load" class="on">Load</button>
+  <button data-t="dash" disabled>Funnel</button>
+  <button data-t="table" disabled>Applicants</button>
+  <button data-t="review" disabled>Review</button>
+  <button data-t="cohort" disabled>Cohort</button>
+  <button data-t="compare" disabled>Compare</button>
+  <button data-t="audit" disabled>Audit</button>
+</nav>
+<main>
+
+<section id="load" class="on">
+  <h2>Load applications</h2>
+  <p class="lead">A CSV export from whatever form tool you use — column names are matched loosely.
+  Stage A runs three passes: cheap parsing for everyone, link resolution for plausible candidates,
+  deep reading only for the uncertain band. Nothing is rejected by a score; rejection is reserved
+  for checkable facts like an empty or duplicate submission.</p>
+  <div class="card"><div class="row">
+    <div><label>Applications CSV</label><input type="file" id="csv" accept=".csv"></div>
+    <div><label><input type="checkbox" id="offline"> Skip link fetching (offline dry run)</label></div>
+    <button class="go" id="up">Run Stage A</button>
+  </div></div>
+  <div id="loadout"></div>
+  <div class="card"><h3>How this scales</h3>
+  <p class="hint">Human attention is a budget that grows sublinearly with applications, not a
+  fraction of them. Everything outside the budget is <b>held with a reason</b>, never silently rejected.</p>
+  <div id="scaling"></div></div>
+</section>
+
+<section id="dash">
+  <h2>Funnel</h2>
+  <p class="lead">Where the pool is, and what it cost.</p>
+  <div id="funnel"></div><div id="dashout"></div>
+</section>
+
+<section id="table">
+  <h2>Applicants</h2>
+  <p class="lead">The primary interface. Click a row to open the evidence pack and score it.</p>
+  <div class="filters" id="filters"></div>
+  <div class="row"><input type="text" id="q" placeholder="search name or id" style="min-width:230px">
+    <span class="hint" id="tcount"></span></div>
+  <div class="scroll"><table id="tbl"></table></div>
+</section>
+
+<section id="review">
+  <h2>Review</h2>
+  <p class="lead">Confirm or correct — not blank-form scoring. Two items are deliberately left for
+  you alone: <b>builder agency</b> and <b>reciprocity</b>. A keyword count guessing at whether
+  someone originated work or executed it would be confidently wrong in exactly the cases that matter.</p>
+  <div id="revout"><div class="hint">Pick an applicant from the Applicants tab.</div></div>
+</section>
+
+<section id="cohort">
+  <h2>Cohort</h2>
+  <p class="lead">Composition runs strictly inside the qualified set — it can never rescue a weak
+  applicant for being rare. Results are inclusion probabilities under perturbed assumptions,
+  not a rank.</p>
+  <div class="card"><div class="row">
+    <div><label>Seats</label><input type="number" id="k" value="25" min="2" style="width:72px"></div>
+    <div><label>Runs</label><input type="number" id="runs" value="120" min="20" step="20" style="width:80px"></div>
+    <button class="go" id="run">Compose</button>
+    <span class="hint" id="lockinfo"></span>
+  </div></div>
+  <div id="cohortout"></div>
+</section>
+
+<section id="compare">
+  <h2>Compare cohorts</h2>
+  <p class="lead">Quality-only, composition, robust consensus, and whatever you selected by hand.
+  If composition is not earning its place, this is where you find out.</p>
+  <div id="cmpout"><div class="hint">Compose a cohort first.</div></div>
+</section>
+
+<section id="audit">
+  <h2>Audit</h2>
+  <p class="lead">Nothing is overwritten. Every proposal, confirmation and override is appended
+  with its rubric, model and geometry version.</p>
+  <div id="auditout"></div>
+</section>
+
+</main>
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+let CFG=null, ROWS=[], FILTER=null, CUR=null, COHORT=null;
+const LOCKED=new Set(), EXCL=new Set(), HUMAN=new Set();
+const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const num=v=>v==null?"—":(typeof v==="number"?(Math.round(v*100)/100):v);
+
+async function post(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});
+ const j=await r.json(); if(!r.ok) throw new Error(j.error||"request failed"); return j;}
+function busy(b,on,l){b.disabled=on;b.textContent=on?"Working…":l;}
+function tab(t){$$("nav button").forEach(x=>x.classList.toggle("on",x.dataset.t===t));
+ $$("section").forEach(s=>s.classList.toggle("on",s.id===t));}
+$$("nav button").forEach(b=>b.onclick=()=>tab(b.dataset.t));
+function enable(){$$("nav button").forEach(b=>b.disabled=false);}
+
+(async()=>{CFG=await post("/api/config");
+ $("#k").value=CFG.batch_size;
+ $("#scaling").innerHTML=`<table><tr><th>Applications N</th><th>Links resolved</th>
+   <th>Deep read</th><th>Human attention M</th><th>M/N</th><th>dM/dN</th></tr>`+
+   CFG.scaling.map(s=>`<tr><td>${s.N.toLocaleString()}</td><td>${s.pass2_resolved}</td>
+   <td>${s.pass3_deep_read}</td><td><b>${s.human_attention_M}</b></td>
+   <td>${(s.human_fraction*100).toFixed(1)}%</td>
+   <td class="mono">${s.dM_dN==null?"—":s.dM_dN}</td></tr>`).join("")+`</table>
+   <div class="hint" style="margin-top:7px">dM/dN falling toward zero is the whole architecture.
+   The optimiser was never the bottleneck — deciding who deserves expensive review is.</div>`;
+})();
+
+/* ---------- Stage A ---------- */
+$("#up").onclick=async()=>{const f=$("#csv").files[0]; if(!f){alert("choose a CSV");return;}
+ busy($("#up"),true);
+ try{const j=await post("/api/load",{csv:await f.text(),offline:$("#offline").checked});
+  ROWS=j.table; renderFunnel(j.funnel,j.dashboard); renderTable(); enable();
+  const bh=j.funnel.band_health;
+  $("#loadout").innerHTML=
+   (j.modality_biased.length?`<div class="note"><b>Gate may be modality-biased on ${j.modality_biased.join(", ")}.</b>
+     Applicants whose evidence lives there are advancing disproportionately less.</div>`:
+    `<div class="ok">Triage looks modality-neutral — no evidence type is being filtered out disproportionately.</div>`)
+   +(bh.ok?"":`<div class="note">${bh.warnings.map(esc).join("<br>")}</div>`)
+   +`<div class="hint" style="margin-top:8px">Stage A took ${j.timings.stage_a_s}s.
+     Dual-review sample of ${j.dual_review.sample.length} drawn across
+     ${Object.keys(j.dual_review.strata).length} strata (borderline, unusual, disagreement, calibration).</div>`;
+  tab("dash");
+ }catch(e){$("#loadout").innerHTML=`<div class="note">${esc(e.message)}</div>`;}
+ busy($("#up"),false,"Run Stage A");};
+
+function renderFunnel(f,d){
+ const steps=[["Applications",f.N,"all parsed, no network"],
+  ["Links resolved",f.pass2_resolved,"pass 2"],["Deep read",f.pass3_deep_read,"pass 3"],
+  ["Human review pool",f.M_needing_human_attention,`budget ${f.review_budget}`],
+  ["Qualified",d.qualified,"independently admissible"],["Seats",d.target_cohort,"composition"]];
+ $("#funnel").innerHTML=steps.map(s=>`<div class="fstep"><b>${s[1]}</b>
+   <span>${esc(s[0])}</span><em>${esc(s[2])}</em></div>`).join("");
+ $("#dashout").innerHTML=`<div class="stats">
+  ${[["advance",f.advance,"auto-advanced"],["human triage",f.human_triage,"ambiguous → human"],
+     ["hold",f.hold,"held with reason"],["reject",f.reject,"hard rule only"],
+     ["override rate",d.human_override_rate==null?"—":(d.human_override_rate*100).toFixed(0)+"%","reviewer vs proposal"],
+     ["evidence conflicts",(d.evidence_conflict_rate*100).toFixed(1)+"%","contradictory claims"],
+     ["manual verification",d.manual_verification_required,"low accessibility"],
+     ["human load",(f.human_load_fraction*100).toFixed(1)+"%","of all applications"]]
+   .map(s=>`<div class="stat"><b>${s[1]}</b><span>${esc(s[0])}</span></div>`).join("")}</div>
+  <div class="card"><h3>Cost shape</h3><div class="mono">${esc(f.cost_shape)}</div>
+   <div class="hint" style="margin-top:6px">Expensive work runs on a shrinking head of the pool.
+   Uniform processing would be 3·N. Rejection here is only ever a checkable fact —
+   duplicate, spam, or an empty submission — never a score.</div></div>`;
+}
+
+/* ---------- table ---------- */
+const FILTERS={"All":()=>true,"Needs review":r=>r.triage_state==="human_triage",
+ "Unscored":r=>["advance","human_triage"].includes(r.triage_state)&&r.unscored_items.length,
+ "High uncertainty":r=>r.uncertainty,"Evidence conflict":r=>r.evidence_conflict,
+ "Manual verification":r=>r.needs_manual_verification,
+ "High agency":r=>(r.agency||0)>=3,"Qualified":r=>r.qualified,
+ "Held":r=>r.triage_state==="hold","Rejected":r=>r.triage_state==="reject"};
+function renderTable(){
+ $("#filters").innerHTML=Object.keys(FILTERS).map(k=>
+  `<button class="alt ${(FILTER||"All")===k?"on":""}" data-f="${esc(k)}">${esc(k)}
+   <span class="hint">${ROWS.filter(FILTERS[k]).length}</span></button>`).join("");
+ $$("#filters button").forEach(b=>b.onclick=()=>{FILTER=b.dataset.f;renderTable();});
+ const term=($("#q").value||"").toLowerCase();
+ const rows=ROWS.filter(FILTERS[FILTER||"All"]).filter(r=>!term||
+   (r.name+r.id).toLowerCase().includes(term));
+ $("#tcount").textContent=`${rows.length} of ${ROWS.length}`;
+ const badge=r=>({advance:'<span class="tag hot">advance</span>',
+  human_triage:'<span class="tag amb">triage</span>',hold:'<span class="tag">hold</span>',
+  reject:'<span class="tag bad">reject</span>'})[r.triage_state]||"";
+ const pinc=COHORT?COHORT.inclusion_probability:{};
+ $("#tbl").innerHTML=`<tr><th>Applicant</th><th>Stage</th><th>Status</th><th>Agency</th>
+  <th>Quality</th><th>Evidence</th><th>Claim conf.</th><th>Flags</th><th>P(in)</th></tr>`+
+  rows.slice(0,600).map(r=>`<tr data-id="${esc(r.id)}">
+   <td><b>${esc(r.name)}</b>${r.city?`<div class="hint">${esc(r.city)}</div>`:""}</td>
+   <td>${badge(r)}<div class="hint mono">${(r.review_worthiness??0).toFixed(2)}</div></td>
+   <td>${esc(r.review_status)}${r.qualified?'<span class="tag hot">qualified</span>':""}</td>
+   <td class="mono">${num(r.agency)}</td><td class="mono">${num(r.quality)}</td>
+   <td><span class="tag ${r.evidence_accessibility==="low"?"amb":""}">${esc(r.evidence_accessibility||"—")}</span></td>
+   <td class="mono">${num(r.claim_confidence)}</td>
+   <td>${r.evidence_conflict?'<span class="tag bad">conflict</span>':""}
+       ${r.needs_manual_verification?'<span class="tag amb">verify</span>':""}
+       ${r.unscored_items.length?`<span class="tag">${r.unscored_items.length} unscored</span>`:""}</td>
+   <td class="mono">${pinc[r.id]!=null?(pinc[r.id]*100).toFixed(0)+"%":"—"}</td></tr>`).join("");
+ $$("#tbl tr[data-id]").forEach(tr=>tr.onclick=()=>openApplicant(tr.dataset.id));
+}
+$("#q").oninput=()=>renderTable();
+
+/* ---------- Stage B ---------- */
+async function openApplicant(id){
+ tab("review"); $("#revout").innerHTML=`<div class="hint">Loading ${esc(id)}…</div>`;
+ const a=await post("/api/applicant",{id}); CUR=a;
+ const p=a.research_pack||{}, acc=p.accessibility||{}, cred=p.credibility||{};
+ const props=Object.fromEntries((a.proposals||[]).map(x=>[x.item,x]));
+ const dirRow=CFG.directions.map(d=>`<div class="prop"><h4>${esc(d.label)}</h4>
+   <div class="hint">${esc(d.question)}</div>
+   <div class="hint" style="margin:4px 0">${esc(d.looks_like)}</div>
+   ${scale("directions",d.key,a.directions[d.key])}</div>`).join("");
+ const qRow=CFG.quality.map(qd=>{const pr=props[qd.key]||{};
+  return `<div class="prop"><h4>${esc(qd.label)}
+   ${pr.source==="human_only"?'<span class="tag amb">your call — not proposed</span>':
+     (pr.proposed!=null?`<span class="tag hot">proposed ${pr.proposed}</span>`:"")}</h4>
+   <div class="hint">${esc(qd.question)}</div>
+   ${pr.proposed!=null?`<div class="hint" style="margin-top:3px"><b>Anchor:</b> ${esc(pr.anchor)}</div>`:""}
+   ${(pr.evidence||[]).filter(Boolean).length?`<div class="hint" style="margin-top:3px"><b>Evidence:</b> ${pr.evidence.filter(Boolean).map(esc).join(" · ")}</div>`:""}
+   ${(pr.counter_evidence||[]).filter(Boolean).length?`<div class="hint" style="color:var(--warn);margin-top:3px"><b>Counter-evidence:</b> ${pr.counter_evidence.filter(Boolean).map(esc).join(" · ")}</div>`:""}
+   ${pr.uncertainty!=null?`<div class="hint">uncertainty ${pr.uncertainty}</div>`:""}
+   ${scale("quality",qd.key,a.quality[qd.key])}</div>`;}).join("");
+ const claims=(p.claims||[]).map(c=>`<tr><td>${esc(c.text)}</td><td><span class="tag">${esc(c.claim_type)}</span></td>
+   <td><span class="tag ${c.status==="contradicted"?"bad":c.status==="verified"?"hot":""}">${esc(c.status)}</span></td>
+   <td class="mono">${c.ownership_confidence}</td>
+   <td class="hint">${esc((c.context||"").slice(0,150))}${c.negated?' <span class="tag bad">negated</span>':""}${c.third_party?' <span class="tag bad">third party</span>':""}</td></tr>`).join("");
+ $("#revout").innerHTML=`<div class="grid2"><div>
+   <div class="card"><h3>${esc(a.name||a.id)} <span class="hint">${esc(a.city||"")}</span></h3>
+    <div class="hint">${esc(p.summary||"")}</div>
+    <div class="${acc.band==="low"?"amb":"ok"}" style="margin-top:9px">
+      <b>Evidence accessibility: ${esc(acc.band||"—")}</b> · claim credibility ${num(cred.score)}
+      ${acc.note?`<br>${esc(acc.note)}`:""}
+      <br><span class="hint">${esc(cred.reason||"")}</span></div>
+    ${(p.contradictions||[]).length?`<div class="note"><b>Contradictions</b><br>
+      ${p.contradictions.map(c=>`${esc(c.low)} vs ${esc(c.high)} (${c.ratio}×) — ${esc(c.note)}`).join("<br>")}</div>`:""}
+    ${(p.missing_evidence||[]).length?`<div class="hint" style="margin-top:7px"><b>Missing:</b> ${p.missing_evidence.map(esc).join(" · ")}</div>`:""}
+    <details><summary>${(p.claims||[]).length} extracted claims with provenance</summary>
+     <div class="scroll" style="max-height:250px;margin-top:6px"><table>
+     <tr><th>Claim</th><th>Type</th><th>Status</th><th>Own.</th><th>Context</th></tr>${claims}</table></div></details>
+    <details><summary>artifacts &amp; full answers</summary>
+     <div class="hint">${(p.artifacts||[]).map(x=>`<a href="${esc(x.url)}" target="_blank">${esc(x.modality||"link")}</a>${x.ok?"":" (dead)"}`).join(" · ")}</div>
+     <div class="hint mono" style="margin-top:6px">${esc(a.text)}</div></details></div>
+   <div class="card"><h3>Quality — is this person independently admissible?</h3>
+    <div class="hint" style="margin-bottom:8px">Composition plays no part in this decision.</div>${qRow}</div>
+   <div class="card"><h3>Capability direction — where does their work sit?</h3>
+    <div class="hint" style="margin-bottom:8px">Allocation, not achievement. A 4 in one direction and 0 elsewhere is healthy.</div>${dirRow}</div>
+   <button class="go" id="save">Save and qualify</button> <span id="saved" class="hint"></span>
+  </div><div>
+   <div class="card"><h3>History</h3><div class="hint">Nothing is overwritten.</div>
+    <div class="scroll" style="max-height:300px;margin-top:6px"><table>
+     <tr><th>When</th><th>Item</th><th>Action</th><th>→</th></tr>
+     ${(a.history||[]).map(h=>`<tr><td class="mono">${esc((h.timestamp_iso||"").slice(5,16))}</td>
+      <td>${esc(h.item)}</td><td>${esc(h.action)}</td><td class="mono">${num(h.final)}</td></tr>`).join("")}
+    </table></div></div></div></div>`;
+ $$("#revout .sc").forEach(i=>i.onchange=()=>{CUR[i.dataset.g][i.dataset.k]=i.value===""?null:Number(i.value);
+   i.classList.toggle("empty",i.value==="");});
+ $$("#revout button.mini").forEach(b=>b.onclick=()=>{
+   const inp=b.parentElement.querySelector(".sc"); inp.value=b.dataset.v;
+   CUR[b.dataset.g][b.dataset.k]=Number(b.dataset.v); inp.classList.remove("empty");
+   [...b.parentElement.querySelectorAll("button.mini")].forEach(x=>x.classList.toggle("on",x===b));});
+ $("#save").onclick=async()=>{busy($("#save"),true);
+   const j=await post("/api/score",{rows:[{id:CUR.id,directions:CUR.directions,quality:CUR.quality}],reviewer_id:"onur"});
+   ROWS=j.table; renderTable();
+   $("#saved").textContent=`saved — ${j.n_qualified} qualified`;
+   busy($("#save"),false,"Save and qualify");};
+}
+function scale(group,key,val){
+ return `<div style="margin-top:5px">${[0,1,2,3,4].map(v=>
+  `<button class="mini ${val==v?"on":""}" data-g="${group}" data-k="${esc(key)}" data-v="${v}">${v}</button>`).join(" ")}
+  <input class="sc ${val==null?"empty":""}" data-g="${group}" data-k="${esc(key)}" type="number" min="0" max="4" value="${val==null?"":val}"></div>`;
+}
+
+/* ---------- Stage C ---------- */
+$("#run").onclick=async()=>{busy($("#run"),true);
+ try{const j=await post("/api/compose",{k:Number($("#k").value),n_runs:Number($("#runs").value),
+      locked:[...LOCKED],excluded:[...EXCL],human_cohort:[...HUMAN]});
+  COHORT=j; renderCohort(j); renderCompare(j); renderTable();
+ }catch(e){$("#cohortout").innerHTML=`<div class="note">${esc(e.message)}</div>`;}
+ busy($("#run"),false,"Compose");};
+
+function renderCohort(j){
+ const g=j.groups, cf=j.counterfactuals;
+ const grp=(title,rows,cls,note)=>`<div class="card"><h3>${title} <span class="hint">${rows.length}</span></h3>
+  <div class="hint" style="margin-bottom:7px">${note}</div>
+  <div class="scroll" style="max-height:260px"><table><tr><th>Applicant</th><th>P(in)</th><th></th><th>Lock</th><th>Exclude</th></tr>
+  ${rows.map(r=>`<tr><td>${esc(r.id)}</td><td class="mono">${(r.p*100).toFixed(0)}%</td>
+   <td style="width:110px"><div class="bar ${r.p<0.35?"red":r.p<0.85?"amber":""}"><i style="width:${r.p*100}%"></i></div></td>
+   <td><button class="mini lk ${LOCKED.has(r.id)?"on":""}" data-id="${esc(r.id)}">lock</button></td>
+   <td><button class="mini ex ${EXCL.has(r.id)?"on":""}" data-id="${esc(r.id)}">exclude</button></td></tr>`).join("")}
+  </table></div></div>`;
+ $("#cohortout").innerHTML=`<div class="stats">
+   <div class="stat"><b>${g.robust_admits.length}</b><span>robust admits</span></div>
+   <div class="stat"><b>${g.composition_sensitive.length}</b><span>competing for ${g.seats_contested} seats</span></div>
+   <div class="stat"><b>${g.near_misses.length}</b><span>near misses</span></div>
+   <div class="stat"><b>${j.n_runs}</b><span>perturbation runs</span></div>
+   <div class="stat"><b>${j.stability}</b><span>run-to-run stability</span></div></div>
+  <div class="amb">${esc(j.framing)}</div>
+  ${g.bandwidth_only.length?`<div class="note"><b>Bandwidth-only candidates:</b> ${g.bandwidth_only.map(esc).join(", ")}.
+    They appear only under one extreme kernel bandwidth — a heuristic nobody chose deliberately.</div>`:""}
+  ${grp("Robust admits",g.robust_admits,"","In under almost every assumption. The argument is settled.")}
+  ${grp("Composition-sensitive",g.composition_sensitive,"","Genuinely competing. This is where your judgment matters most.")}
+  ${grp("Near misses",g.near_misses,"","Rarely selected, but worth seeing before you close the batch.")}
+  <div class="card"><h3>Counterfactuals</h3>
+   <div class="hint" style="margin-bottom:7px">What actually changes if you let someone in.</div>
+   <div class="scroll" style="max-height:320px"><table>
+    <tr><th>Candidate</th><th>Displaces</th><th>Δ volume</th><th>Coverage</th><th>Δ faultline</th><th>Explanation</th></tr>
+    ${cf.map(c=>`<tr><td><b>${esc(c.candidate_id)}</b><div class="hint">q ${c.quality} · atyp ${c.atypicality}</div></td>
+     <td>${esc(c.would_displace_id)}</td><td class="mono ${c.delta_logdet<0?"":""}">${c.delta_logdet}</td>
+     <td>${c.coverage_gained.map(x=>`<span class="tag hot">+${esc(x)}</span>`).join("")}
+         ${c.coverage_lost.map(x=>`<span class="tag bad">−${esc(x)}</span>`).join("")}</td>
+     <td class="mono">${c.delta_faultline}</td><td class="hint">${esc(c.explanation)}</td></tr>`).join("")}
+   </table></div></div>`;
+ $$("#cohortout .lk").forEach(b=>b.onclick=()=>{LOCKED.has(b.dataset.id)?LOCKED.delete(b.dataset.id):LOCKED.add(b.dataset.id);
+   EXCL.delete(b.dataset.id); $("#run").click();});
+ $$("#cohortout .ex").forEach(b=>b.onclick=()=>{EXCL.has(b.dataset.id)?EXCL.delete(b.dataset.id):EXCL.add(b.dataset.id);
+   LOCKED.delete(b.dataset.id); $("#run").click();});
+ $("#lockinfo").textContent=`${LOCKED.size} locked · ${EXCL.size} excluded`;
+}
+
+function renderCompare(j){
+ const c=j.comparison, names=Object.keys(c.cohorts||{});
+ if(!names.length){$("#cmpout").innerHTML=`<div class="hint">no cohorts</div>`;return;}
+ const keys=["n","mean_quality","min_quality","directions_covered_at_3","redundancy",
+             "logdet","mean_atypicality","faultline","mean_inclusion_probability"];
+ $("#cmpout").innerHTML=`<div class="${c.verdict.includes("NOT")?"note":"ok"}">${esc(c.verdict)}</div>
+  <div class="card"><table><tr><th>Metric</th>${names.map(n=>`<th>${esc(n.replace(/_/g," "))}</th>`).join("")}</tr>
+  ${keys.map(k=>`<tr><td>${esc(k.replace(/_/g," "))}</td>
+   ${names.map(n=>`<td class="mono">${num((c.cohorts[n]||{})[k])}</td>`).join("")}</tr>`).join("")}
+  </table>
+  <div class="hint" style="margin-top:8px">${Object.entries(c.metric_notes||{}).map(([k,v])=>`<b>${esc(k)}</b>: ${esc(v)}`).join("<br>")}</div></div>
+  <div class="card"><h3>Overlap</h3><table>${Object.entries(c.overlap||{}).map(([k,v])=>
+   `<tr><td>${esc(k)}</td><td style="width:160px"><div class="bar"><i style="width:${v*100}%"></i></div></td>
+    <td class="mono">${v}</td></tr>`).join("")}</table></div>`;
+}
+
+$$('nav button[data-t="audit"]').forEach(b=>b.addEventListener("click",async()=>{
+ const j=await post("/api/audit",{});
+ const o=j.override;
+ $("#auditout").innerHTML=`<div class="stats">
+   <div class="stat"><b>${o.n}</b><span>scored decisions</span></div>
+   <div class="stat"><b>${o.override_rate==null?"—":(o.override_rate*100).toFixed(0)+"%"}</b><span>override rate</span></div>
+   <div class="stat"><b>${j.events.length}</b><span>recent events</span></div></div>
+  <div class="card"><h3>Versions</h3><div class="mono">${esc(JSON.stringify(j.versions))}</div></div>
+  ${o.by_item?`<div class="card"><h3>Override by rubric item</h3>
+   <div class="hint" style="margin-bottom:6px">${esc(o.note||"")}</div><table>
+   <tr><th>Item</th><th>Override rate</th><th>Mean |Δ|</th><th>n</th></tr>
+   ${Object.entries(o.by_item).map(([k,v])=>`<tr><td>${esc(k)}</td>
+    <td class="mono">${(v.override_rate*100).toFixed(0)}%</td><td class="mono">${num(v.mean_abs_delta)}</td>
+    <td class="mono">${v.n}</td></tr>`).join("")}</table></div>`:""}
+  <div class="card"><h3>Recent events</h3><div class="scroll" style="max-height:340px"><table>
+   <tr><th>When</th><th>Applicant</th><th>Item</th><th>Action</th><th>Proposed</th><th>Final</th><th>Reviewer</th></tr>
+   ${j.events.slice().reverse().map(e=>`<tr><td class="mono">${esc((e.timestamp_iso||"").slice(5,16))}</td>
+    <td>${esc(e.applicant_id)}</td><td>${esc(e.item)}</td><td>${esc(e.action)}</td>
+    <td class="mono">${num(e.proposed)}</td><td class="mono">${num(e.final)}</td>
+    <td>${esc(e.reviewer_id)}</td></tr>`).join("")}</table></div></div>`;
+}));
+</script></body></html>
