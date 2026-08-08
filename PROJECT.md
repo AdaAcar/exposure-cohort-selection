@@ -241,6 +241,28 @@ whose whole purpose is to wait for the human. Two tests in `tests/test_all.py`
 pin both halves (refusal without a sheet, composition once a reviewer has moved a
 score). Nothing on the web path changed.
 
+**Resolved discrepancy — confirmation was disagreement, not review, on the CLI
+path.** `rubric_score.read_review_sheet` set `score_source = "human"` only when
+at least one score in the sheet differed from what was already on the
+applicant, so a reviewer who checked every proposed value and agreed with all
+of them was indistinguishable from a sheet nobody had opened, and stayed
+unconfirmed. The web path never had this bug: `pipeline.apply_scores` sets
+`score_source = "human"` on every applicant a reviewer submits, whether or not
+any value moved, because submission is itself the review event. The CLI's CSV
+format had no equivalent signal — an untouched, machine-prefilled cell and a
+deliberately reconfirmed one are byte-identical — so `write_review_sheet` now
+emits a `reviewed` column, and `read_review_sheet` treats a row as confirmed
+when either that column is marked or a score actually changed; regenerating or
+re-opening a sheet does neither. `read_review_sheet` also takes an optional
+`store`, and the `run` command now supplies one, so every scored cell in a
+confirmed row is appended to `audit.jsonl` as `score` / `confirm` / `override`
+via the same `Store.record_score_change` the web path uses (invariant 10) —
+the CLI path previously wrote no audit log at all. Three tests in
+`tests/test_all.py` pin this: an unchanged-but-marked-reviewed sheet confirms
+and logs only confirmations, an untouched or never-scored sheet stays
+unconfirmed and logs nothing, and an actual override still confirms and is
+logged as `override` alongside `confirm` events for the cells around it.
+
 ---
 
 ## 6. Current product priorities
@@ -339,8 +361,8 @@ gate must not favour applicants whose work happens to live on a code host).
   `shipping_velocity`, `reciprocity`. `evidence_verifiability` no longer exists —
   a test asserts its absence — but stale references remain in `tier0.py`'s
   docstring and in a dead branch of `rubric_score.py`.
-- README.md's install section says "52 tests"; the suite is **82** tests
-  (QUICKSTART.md is correct, and `python verify_install.py` reports 82/82 passing).
+- README.md's install section says "52 tests"; the suite is **85** tests
+  (QUICKSTART.md is correct, and `python verify_install.py` reports 85/85 passing).
 - The repository root contains `exposure-batch-review-copilot/`, a byte-identical
   packaged snapshot of the source tree, plus a `.zip`. **`src/`, `serve.py` and `rubric.yaml` at the
   repository root are the live copy**; the nested directory is `pack.sh` output and
