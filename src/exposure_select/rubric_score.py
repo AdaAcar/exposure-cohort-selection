@@ -11,6 +11,19 @@ override is recorded so you can measure model-vs-human disagreement per
 rubric item — that is the calibration loop, and it is the reason to keep
 the sheet rather than trusting the model.
 
+Human confirmation records that a reviewer looked at the applicant, not that
+they disagreed with the model. A reviewer who checks every proposed score and
+agrees with all of them must still count as `score_source == "human"` — that
+is what `require_human_confirmation` is actually gating on (PROJECT.md
+invariant 5). Moving a score is unambiguous evidence of that: nobody edits a
+cell by accident. Agreeing with every value leaves the numbers identical to
+what `write_review_sheet` prefilled, so the sheet carries an explicit
+`reviewed` column for that case — the CSV analogue of clicking "confirm" in
+the web workspace, which sets `score_source` on submission regardless of
+whether any value changed (`pipeline.apply_scores`). Generating or re-opening
+a sheet nobody has touched must leave `reviewed` blank and every value
+unmoved, so it stays unconfirmed.
+
 Keeping a human on this step is also what keeps fully-automated-decision
 rules (GDPR Art. 22) out of scope, which matters given how much of the
 membership sits in the EU.
@@ -104,17 +117,21 @@ def score_with_model(apps: list[Applicant], rubric: Rubric,
     return apps
 
 
+REVIEWED_TRUTHY = {"y", "yes", "1", "true", "x", "confirmed", "reviewed", "done"}
+
+
 def write_review_sheet(apps: list[Applicant], rubric: Rubric, path: str | Path) -> Path:
     keys = rubric.direction_keys + rubric.quality_keys
     path = Path(path)
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["id", "name", "city", "source", "links"] + keys +
+        w.writerow(["id", "name", "city", "source", "reviewed", "links"] + keys +
                    [f"cite__{k}" for k in keys])
         for a in apps:
             cites = a.signals.get("citations", {})
             w.writerow(
                 [a.id, a.name, a.city, a.score_source,
+                 "yes" if a.score_source == "human" else "",
                  " | ".join(x["url"] for x in a.verified_artifacts[:4])] +
                 ["" if a.directions.get(k, a.quality.get(k)) is None
              else a.directions.get(k, a.quality.get(k)) for k in keys] +
@@ -123,7 +140,13 @@ def write_review_sheet(apps: list[Applicant], rubric: Rubric, path: str | Path) 
     return path
 
 
-def read_review_sheet(apps: list[Applicant], rubric: Rubric, path: str | Path) -> list[Applicant]:
+def read_review_sheet(apps: list[Applicant], rubric: Rubric, path: str | Path, *,
+                      store=None, reviewer_id: str = "reviewer") -> list[Applicant]:
+    """Read a completed sheet back. `store`, if given, is an
+    `exposure_select.store.Store` that receives one audit event per scored
+    cell in every confirmed row — `record_score_change` sorts each into
+    score / confirm / override, the same three-way split the web path
+    produces (invariant 10)."""
     by_id = {a.id: a for a in apps}
     # Route each column by which INSTRUMENT it belongs to, from the rubric.
     # Deciding by "is this key already in app.directions" silently sent every
@@ -135,7 +158,8 @@ def read_review_sheet(apps: list[Applicant], rubric: Rubric, path: str | Path) -
         app = by_id.get((row.get("id") or "").strip())
         if not app:
             continue
-        changed = []
+        reviewed_flag = (row.get("reviewed") or "").strip().lower() in REVIEWED_TRUTHY
+        changed, seen = [], []
         for k, where in dest.items():
             raw = (row.get(k) or "").strip()
             if not raw:
@@ -147,12 +171,28 @@ def read_review_sheet(apps: list[Applicant], rubric: Rubric, path: str | Path) -
                 continue
             target = app.directions if where == "directions" else app.quality
             prev = target.get(k)
+            seen.append((k, prev, new_v))
             if prev is None or abs(new_v - prev) > 1e-9:
                 changed.append((k, prev, new_v))
             target[k] = new_v
-        if changed:
+
+        # Confirmation is an explicit review EVENT, not a disagreement. Moving
+        # a score is unambiguous evidence someone looked (`changed`); agreeing
+        # with every proposed value has to be signalled some other way, since
+        # an untouched cell and a deliberately-reconfirmed one are otherwise
+        # byte-identical — that is what `reviewed` is for. Neither condition
+        # is satisfied by merely generating or re-opening the sheet.
+        confirmed = reviewed_flag or bool(changed)
+        if confirmed:
             app.score_source = "human"
-            app.signals["overrides"] = [{"item": k, "from": o, "to": n} for k, o, n in changed]
+            if changed:
+                app.signals["overrides"] = [{"item": k, "from": o, "to": n}
+                                            for k, o, n in changed]
+            if store is not None:
+                for k, prev, new_v in seen:
+                    # `prev` is what write_review_sheet prefilled — the
+                    # proposal the reviewer saw — so it doubles as `proposed`.
+                    store.record_score_change(app.id, k, prev, prev, new_v, reviewer_id)
     return apps
 
 

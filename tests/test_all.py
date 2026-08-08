@@ -569,6 +569,100 @@ def test_review_sheet_survives_a_garbled_cell():
     assert any("could not read" in n for n in app.notes)
 
 
+def test_review_sheet_confirms_unchanged_scores_when_reviewed_is_marked():
+    """Regression: score_source used to flip to 'human' only when a reviewer
+    DISAGREED with the model. A reviewer who checks every proposed value and
+    agrees with all of them must still count as human-confirmed — confirmation
+    records that a person reviewed the applicant, not that they overrode the
+    model (PROJECT.md invariant 5)."""
+    import csv
+    import tempfile
+    from exposure_select.rubric import Applicant
+    from exposure_select.rubric_score import read_review_sheet, write_review_sheet
+    from exposure_select.store import Store
+
+    r = load_rubric(ROOT / "rubric.yaml")
+    app = Applicant(id="A1", directions={k: 2.0 for k in r.direction_keys},
+                    quality={k: 2.0 for k in r.quality_keys}, score_source="llm")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "review.csv"
+        write_review_sheet([app], r, path)
+        rows = list(csv.DictReader(path.read_text().splitlines()))
+        rows[0]["reviewed"] = "yes"          # confirmed; no score cell touched
+        with path.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        store = Store(d)
+        read_review_sheet([app], r, path, store=store, reviewer_id="dana")
+        events = store.history("A1")
+    assert app.score_source == "human"
+    assert "overrides" not in app.signals, "nothing actually changed"
+    assert events and all(e["action"] == "confirm" for e in events), \
+        "every scored cell round-tripped unchanged, so the audit log must " \
+        "record confirmations, not proposals or overrides"
+
+
+def test_review_sheet_untouched_does_not_count_as_confirmed():
+    """Merely generating — or later re-opening — a prefilled sheet is not a
+    review event. Neither leaves any evidence a human looked, so score_source
+    must stay whatever it was before, and no audit event should appear."""
+    import tempfile
+    from exposure_select.rubric import Applicant
+    from exposure_select.rubric_score import read_review_sheet, write_review_sheet
+    from exposure_select.store import Store
+
+    r = load_rubric(ROOT / "rubric.yaml")
+    app = Applicant(id="A1", directions={k: 2.0 for k in r.direction_keys},
+                    quality={k: 2.0 for k in r.quality_keys}, score_source="llm")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "review.csv"
+        write_review_sheet([app], r, path)
+        store = Store(d)
+        read_review_sheet([app], r, path, store=store)   # opened, nothing edited
+    assert app.score_source == "llm"
+    assert store.history("A1") == []
+
+    # Model-only applicants (never scored at all) must stay unconfirmed too.
+    blank = Applicant(id="A2")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "review.csv"
+        write_review_sheet([blank], r, path)
+        read_review_sheet([blank], r, path)
+    assert blank.score_source == "none"
+
+
+def test_review_sheet_override_counts_as_human_and_audit_distinguishes_it():
+    """The other half of the same invariant: an actual score change is
+    unambiguous evidence of review and must still confirm — and the persisted
+    audit log must record that cell as an override while every other,
+    unchanged cell in the same row is recorded as a confirm, not a proposal."""
+    import csv
+    import tempfile
+    from exposure_select.rubric import Applicant
+    from exposure_select.rubric_score import read_review_sheet, write_review_sheet
+    from exposure_select.store import Store
+
+    r = load_rubric(ROOT / "rubric.yaml")
+    app = Applicant(id="A1", directions={k: 2.0 for k in r.direction_keys},
+                    quality={k: 2.0 for k in r.quality_keys}, score_source="llm")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "review.csv"
+        write_review_sheet([app], r, path)
+        rows = list(csv.DictReader(path.read_text().splitlines()))
+        rows[0][r.quality_keys[0]] = "4"     # a reviewer moving one score
+        with path.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        store = Store(d)
+        read_review_sheet([app], r, path, store=store, reviewer_id="dana")
+        actions = {e["item"]: e["action"] for e in store.history("A1")}
+    assert app.score_source == "human"
+    assert actions[r.quality_keys[0]] == "override"
+    assert actions[r.direction_keys[0]] == "confirm"
+
+
 # --- Stage A: evidence, triage, scalability ---------------------------------
 
 def _pipeline(offline=True, out=None):

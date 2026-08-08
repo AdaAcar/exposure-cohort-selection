@@ -36,6 +36,7 @@ from .rubric_score import (disagreement_report, read_review_sheet, score_with_mo
                            write_review_sheet)
 from .geometry import scale_invariance_distortion
 from .select import faultline_strength, select_batch
+from .store import Store
 from .tier0 import modality_balance_report, run_tier0
 
 
@@ -177,6 +178,7 @@ def main(argv=None) -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    store = Store(out)
     rubric = load_rubric(args.rubric)
     k = args.batch_size or rubric.policy.get("batch_size", 25)
 
@@ -204,7 +206,7 @@ def main(argv=None) -> int:
         print(f"tier 1 — {sum(1 for a in shortlist if a.score_source=='llm')} scored by model")
 
     if args.review:
-        shortlist = read_review_sheet(shortlist, rubric, args.review)
+        shortlist = read_review_sheet(shortlist, rubric, args.review, store=store)
         n_human = sum(1 for a in shortlist if a.score_source == "human")
         print(f"tier 2 — {n_human} human-confirmed"
               + ("  (no overrides found — check the sheet's id column)" if not n_human else ""))
