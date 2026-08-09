@@ -16,3 +16,5 @@ venv/
 # Environment variables / secrets
 .env
 .env.*
+out/
+.claude/

@@ -146,6 +146,27 @@ class Pipeline:
                 "blocked": res["blocked"][:200], "rule": res["rule"],
                 "disagreement": disagreement_table(self.review_pool())[:25]}
 
+    def applicant_status(self, a) -> dict:
+        """Per-applicant qualification, computed the same way the qualified
+        set is — on a list of one. No pool-relative term can enter this
+        (see test_qualification_ignores_composition_entirely), so surfacing
+        it live in the reviewer workspace cannot let composition leak into
+        qualification."""
+        res = qualified_set([a], self.rubric)
+        if res["blocked"]:
+            return {"qualified": False, "reasons": res["blocked"][0]["reasons"]}
+        return {"qualified": True, "reasons": []}
+
+    def set_flag(self, a, flagged: bool, reviewer_id="reviewer", reason="") -> dict:
+        """Reviewer-only uncertainty marker: 'I looked at this and I'm not
+        ready to confirm or override — it needs deeper review.' Distinct from
+        propose/confirm/override so the audit log keeps recording three
+        separate kinds of event as three separate kinds of event."""
+        a.flagged = bool(flagged)
+        self.store.record(AuditEvent(a.id, "flag" if a.flagged else "unflag",
+                                     reason=reason, reviewer_id=reviewer_id))
+        return {"id": a.id, "flagged": a.flagged}
+
     # -- Stage C ----------------------------------------------------------
     def vectors(self, pool):
         X = np.array([[float(a.directions.get(k) or 0.0)
@@ -265,11 +286,13 @@ class Pipeline:
                 "uncertainty": tri.get("uncertain", False),
                 "qualified": a.id in qual_ids,
                 "unscored_items": missing,
+                "flagged": a.flagged,
             })
         return rows
 
 
 QUEUES = {
+    "needs_deeper_review": lambda r: r["flagged"],
     "ambiguous_triage": lambda r: r["triage_state"] == "human_triage",
     "evidence_conflict": lambda r: r["evidence_conflict"],
     "manual_verification": lambda r: r["needs_manual_verification"],

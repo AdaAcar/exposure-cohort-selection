@@ -123,6 +123,7 @@ class Applicant:
     quality: dict = field(default_factory=dict)
     score_source: str = "none"       # auto | llm | human
     notes: list[str] = field(default_factory=list)
+    flagged: bool = False            # reviewer marked: uncertain / needs deeper review
 
     @property
     def verified_artifacts(self) -> list[dict]:

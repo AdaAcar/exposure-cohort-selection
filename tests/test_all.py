@@ -962,6 +962,73 @@ def test_queues_partition_work_without_browsing_the_pool():
     assert not (set(qs["ambiguous_triage"]) & set(qs["low_priority_hold"]))
 
 
+# --- reviewer workspace: flag / applicant_status state transitions ----------
+
+def test_flag_toggle_is_audited_as_distinct_from_confirm_and_override():
+    """Marking uncertainty is a fourth kind of human action, not a disguised
+    score change — it must never contaminate the confirm/override accounting
+    invariant 10 relies on."""
+    p, r = _pipeline()
+    p.stage_b_propose()
+    a = p.review_pool()[0]
+    assert a.flagged is False
+    out = p.set_flag(a, True, "onur", "not sure about this one")
+    assert out == {"id": a.id, "flagged": True}
+    assert a.flagged is True
+    # stage_b_propose already wrote "propose" events for this applicant — the
+    # flag must land alongside them, not disturb them.
+    flag_events = [e for e in p.store.history(a.id) if e["action"] in ("flag", "unflag")]
+    assert [e["action"] for e in flag_events] == ["flag"]
+    assert flag_events[0]["reason"] == "not sure about this one"
+    assert all(e["action"] == "propose" for e in p.store.history(a.id)
+               if e["action"] not in ("flag", "unflag"))
+
+    p.set_flag(a, False, "onur")
+    assert a.flagged is False
+    flag_events = [e for e in p.store.history(a.id) if e["action"] in ("flag", "unflag")]
+    assert [e["action"] for e in flag_events] == ["flag", "unflag"]
+
+    row = next(x for x in p.table() if x["id"] == a.id)
+    assert row["flagged"] is False
+    assert a.id not in queues(p.table())["needs_deeper_review"]
+    p.set_flag(a, True, "onur")
+    assert a.id in queues(p.table())["needs_deeper_review"]
+
+
+def test_applicant_status_matches_the_pool_qualified_set():
+    """The workspace shows a live qualification panel computed per applicant.
+    It must agree exactly with the real qualified set used at Stage C —
+    otherwise the workspace could tell a reviewer one thing while composition
+    sees another."""
+    p, r = _scored_pipeline()
+    pool = p.review_pool()
+    qual_ids = {a.id for a in qualified_set(pool, r)["qualified"]}
+    for a in pool:
+        status = p.applicant_status(a)
+        assert status["qualified"] == (a.id in qual_ids)
+        if not status["qualified"]:
+            assert status["reasons"]
+
+
+def test_applicant_status_is_composition_free():
+    """Same rule as qualified_set itself: evaluating one applicant alone must
+    give the identical verdict as evaluating them inside the full pool."""
+    p, r = _scored_pipeline()
+    pool = p.review_pool()
+    for a in pool[:5]:
+        alone = qualified_set([a], r)
+        assert p.applicant_status(a)["qualified"] == (not alone["blocked"])
+
+
+def test_unscored_applicant_is_not_qualified_and_names_the_reason():
+    p, r = _pipeline()
+    p.stage_b_propose()
+    a = p.review_pool()[0]
+    status = p.applicant_status(a)
+    assert status["qualified"] is False
+    assert any("unscored" in reason for reason in status["reasons"])
+
+
 def test_scaling_projection_shape():
     cfg = load_rubric(ROOT / "rubric.yaml").triage
     rows = scaling_projection(cfg, sizes=(150, 1500, 15000))
@@ -1012,7 +1079,7 @@ def test_web_server_imports_and_routes_are_wired():
     spec.loader.exec_module(mod)
     for route in ("/api/config", "/api/load", "/api/applicant", "/api/score",
                   "/api/queue", "/api/compose", "/api/dashboard", "/api/audit",
-                  "/api/reliability", "/api/interaction"):
+                  "/api/reliability", "/api/interaction", "/api/flag"):
         assert route in mod.ROUTES and callable(mod.ROUTES[route])
     assert (ROOT / "web" / "index.html").is_file()
 

@@ -103,6 +103,8 @@ def api_applicant(payload):
             "directions": {k: a.directions.get(k) for k in _rubric().direction_keys},
             "quality": {k: a.quality.get(k) for k in _rubric().quality_keys},
             "text": (a.text or "")[:6000],
+            "flagged": a.flagged,
+            "qualification": p.applicant_status(a),
             "history": p.store.history(a.id)[-25:]}
 
 
@@ -110,9 +112,23 @@ def api_score(payload):
     p = _pipe()
     out = p.apply_scores(payload["rows"], payload.get("reviewer_id", "reviewer"))
     qual = p.stage_b_qualify()
-    return {**out, **qual, "table": p.table(),
+    by_id = {a.id: a for a in p.apps}
+    applicant_status = {row["id"]: p.applicant_status(by_id[row["id"]])
+                        for row in payload["rows"] if row.get("id") in by_id}
+    return {**out, **qual, "applicant_status": applicant_status, "table": p.table(),
             "queues": {k: len(v) for k, v in queues(p.table()).items()},
             "dashboard": p.dashboard()}
+
+
+def api_flag(payload):
+    p = _pipe()
+    a = next((x for x in p.apps if x.id == payload["id"]), None)
+    if a is None:
+        raise ValueError("no such applicant")
+    out = p.set_flag(a, bool(payload.get("flagged")),
+                     payload.get("reviewer_id", "reviewer"), payload.get("reason", ""))
+    return {**out, "table": p.table(),
+            "queues": {k: len(v) for k, v in queues(p.table()).items()}}
 
 
 def api_queue(payload):
@@ -185,7 +201,7 @@ ROUTES = {
     "/api/score": api_score, "/api/queue": api_queue, "/api/compose": api_compose,
     "/api/dashboard": api_dashboard, "/api/recall": api_recall,
     "/api/reliability": api_reliability, "/api/interaction": api_interaction,
-    "/api/audit": api_audit,
+    "/api/audit": api_audit, "/api/flag": api_flag,
 }
 
 
