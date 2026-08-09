@@ -27,6 +27,8 @@ from _bootstrap import ensure_importable  # noqa: E402
 
 ensure_importable(HERE)
 
+from exposure_select.evidence import DOCUMENT_TYPES, suggest_mappings  # noqa: E402
+from exposure_select.ingest import applicant_index  # noqa: E402
 from exposure_select.interactions import Interaction, InteractionLog  # noqa: E402
 from exposure_select.pipeline import Pipeline, queues, scaling_projection  # noqa: E402
 from exposure_select.reliability import reliability_report  # noqa: E402
@@ -70,7 +72,20 @@ def api_config(_):
                                                 "review_budget_exponent")},
         "scaling": scaling_projection(r.triage, sizes=(150, 500, 1500, 5000, 15000)),
         "queues": list(queues([]).keys()),
+        "document_types": list(DOCUMENT_TYPES),
     }
+
+
+def api_document_mapping(payload):
+    """Read-only preview for the document-mapping step: given the CSV a
+    reviewer is about to load and the filenames of the PDFs they picked,
+    suggest which applicant and document type each one looks like — without
+    ingesting anything. The reviewer confirms or overrides both in the UI
+    before /api/load ever sees these files."""
+    index = applicant_index(payload.get("csv") or "")
+    pairs = [(a["id"], a["name"]) for a in index]
+    return {"applicants": index,
+            "suggestions": suggest_mappings(pairs, payload.get("filenames") or [])}
 
 
 def api_load(payload):
@@ -78,7 +93,7 @@ def api_load(payload):
     p = Pipeline(r, out_dir=str(HERE / "out"), offline=bool(payload.get("offline")))
     with LOCK:
         STATE.update(pipe=p, stage_c=None, human_cohort=[], locked=[], excluded=[])
-    p.load(payload["csv"], is_text=True)
+    load_result = p.load(payload["csv"], is_text=True, documents=payload.get("documents"))
     funnel = p.stage_a()
     prop = p.stage_b_propose()
     return {"funnel": funnel, "stage_b": {k: v for k, v in prop.items()
@@ -86,6 +101,7 @@ def api_load(payload):
             "dual_review": prop["dual_review"],
             "modality_balance": p.balance,
             "modality_biased": [m for m, b in p.balance.items() if b["biased"]],
+            "documents": load_result["documents"],
             "dashboard": p.dashboard(), "table": p.table(),
             "queues": {k: len(v) for k, v in queues(p.table()).items()},
             "timings": p.timings}
@@ -202,6 +218,7 @@ ROUTES = {
     "/api/dashboard": api_dashboard, "/api/recall": api_recall,
     "/api/reliability": api_reliability, "/api/interaction": api_interaction,
     "/api/audit": api_audit, "/api/flag": api_flag,
+    "/api/document_mapping": api_document_mapping,
 }
 
 

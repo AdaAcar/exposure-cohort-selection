@@ -2,6 +2,7 @@
 
 Run: python -m pytest tests/ -q      (or: python tests/test_all.py)
 """
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,10 @@ from exposure_select.metric import (  # noqa: E402
 from exposure_select.claims import (  # noqa: E402
     STATUS_WEIGHT, accessibility, credibility, detect_contradictions,
     detect_duplicates, extract_claims)
+from exposure_select.evidence import (  # noqa: E402
+    EvidenceSpan, artifact_spans, attach_documents, attribute, candidate_applicant,
+    form_spans, pdf_spans, suggest_mapping, suggest_mappings)
+from exposure_select.ingest import applicant_index  # noqa: E402
 from exposure_select.compare import build_standard_cohorts, compare_cohorts  # noqa: E402
 from exposure_select.interactions import Interaction, InteractionLog  # noqa: E402
 from exposure_select.pipeline import Pipeline, queues, scaling_projection  # noqa: E402
@@ -745,6 +750,363 @@ def test_contradiction_detection_flags_inconsistent_magnitudes():
     assert detect_contradictions(c)
 
 
+# --- evidence layer: normalized multi-source ingestion ----------------------
+
+def _make_pdf(page_texts: list[str]) -> bytes:
+    """A minimal, hand-built multi-page PDF with a real text layer — enough
+    for pypdf to read back, without pulling in a PDF-writing dependency just
+    for tests. No compression, no fonts beyond base Helvetica."""
+    n = len(page_texts)
+    kids = " ".join(f"{3 + i} 0 R" for i in range(n))
+    font_num = 3 + n
+    content_start = font_num + 1
+    objs = ["<</Type/Catalog/Pages 2 0 R>>",
+            f"<</Type/Pages/Kids[{kids}]/Count {n}>>"]
+    for _ in page_texts:
+        objs.append(f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
+                    f"/Resources<</Font<</F1 {font_num} 0 R>>>>"
+                    f"/Contents {content_start + len(objs) - 2} 0 R>>")
+    objs.append("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>")
+    for t in page_texts:
+        esc = t.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+        stream = f"BT /F1 12 Tf 72 700 Td ({esc}) Tj ET"
+        objs.append(f"<</Length {len(stream)}>>stream\n{stream}\nendstream")
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for i, o in enumerate(objs, start=1):
+        offsets.append(buf.tell())
+        buf.write(f"{i} 0 obj{o}endobj\n".encode("latin-1"))
+    xref_start = buf.tell()
+    total = len(objs) + 1
+    buf.write(f"xref\n0 {total}\n".encode())
+    buf.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode())
+    buf.write(f"trailer<</Size {total}/Root 1 0 R>>\nstartxref\n{xref_start}\n%%EOF".encode())
+    return buf.getvalue()
+
+
+def _pipeline_with_docs(documents, offline=True):
+    import tempfile
+    r = load_rubric(ROOT / "rubric.yaml")
+    p = Pipeline(r, out_dir=tempfile.mkdtemp(), offline=offline)
+    result = p.load(SAMPLE, documents=documents)
+    return p, r, result
+
+
+def test_csv_only_ingestion_is_unaffected_by_the_evidence_layer():
+    """Loading a CSV with no documents must look exactly like the world before
+    the evidence layer existed: one application_form span per free-text
+    answer, no attachments, and a normal Stage A run."""
+    p, r, result = _pipeline_with_docs(None)
+    assert result["documents"] == {"matched": [], "unmatched": [], "unreadable": []}
+    assert p.apps
+    for a in p.apps:
+        assert a.attachments == []
+        assert a.evidence, f"{a.id} has no evidence spans"
+        assert all(s.source_type == "application_form" and s.applicant_supplied
+                   for s in a.evidence)
+    funnel = p.stage_a()
+    assert funnel["N"] == len(p.apps)
+    for a in p.apps:
+        assert all(c.source_type == "application_form" and c.applicant_supplied
+                   for c in a.claims)
+
+
+def test_linkedin_pdf_is_ingested_and_flows_into_claims():
+    aid = "A0001"
+    pdf = _make_pdf(["LinkedIn profile: Founder at Acme, grew the product to "
+                     "77k users and 9k MRR."])
+    p, r, result = _pipeline_with_docs(
+        [{"filename": f"{aid}-linkedin.pdf", "data": pdf}])
+    assert result["documents"]["matched"] == [
+        {"filename": f"{aid}-linkedin.pdf", "id": aid, "source_type": "linkedin_pdf",
+         "pages": 1, "readable_pages": 1}]
+    app = next(a for a in p.apps if a.id == aid)
+    li_spans = [s for s in app.evidence if s.source_type == "linkedin_pdf"]
+    assert len(li_spans) == 1 and li_spans[0].applicant_supplied and li_spans[0].ok
+    assert "77k users" in app.text
+
+    p.stage_a()
+    app = next(a for a in p.apps if a.id == aid)
+    li_claims = [c for c in app.claims if c.source_type == "linkedin_pdf"]
+    assert li_claims, "no claim was attributed to the LinkedIn PDF"
+    assert all(c.applicant_supplied for c in li_claims)
+    assert any("77k" in c.text for c in li_claims)
+
+
+def test_cv_pdf_ingestion_preserves_page_references():
+    aid = "A0002"
+    pdf = _make_pdf(["Experience: shipped a 40k-user product in 2023.",
+                     "Education: BSc Computer Science."])
+    p, r, result = _pipeline_with_docs([{"filename": f"{aid}-cv.pdf", "data": pdf}])
+    assert result["documents"]["matched"][0]["source_type"] == "cv_pdf"
+    assert result["documents"]["matched"][0]["pages"] == 2
+    app = next(a for a in p.apps if a.id == aid)
+    cv_spans = sorted((s for s in app.evidence if s.source_type == "cv_pdf"),
+                      key=lambda s: s.location)
+    assert [s.location for s in cv_spans] == ["page 1 of 2", "page 2 of 2"]
+    assert "BSc" in cv_spans[1].text and "40k-user" in cv_spans[0].text
+
+
+def test_provenance_is_retained_per_claim_and_per_span():
+    """Every claim can name where it came from, and whether that source was
+    applicant-supplied-and-unverified or independently fetched by this
+    system — the distinction the whole module exists to preserve."""
+    row = {"traction": "We reached 12k users in 2025."}
+    spans = form_spans(row, ["traction"])
+    assert spans[0].source_type == "application_form"
+    assert spans[0].applicant_supplied is True
+    assert spans[0].location == "column: traction"
+
+    pdf_span = pdf_spans(_make_pdf(["Grew to 30k followers."]), "linkedin_pdf", "x.pdf")[0]
+    assert pdf_span.source_type == "linkedin_pdf" and pdf_span.applicant_supplied is True
+    assert pdf_span.location == "page 1 of 1"
+
+    claims = detect_duplicates(extract_claims("We reached 12k users in 2025."))
+    attribute(claims, spans)
+    assert claims[0].source_type == "application_form"
+    assert claims[0].applicant_supplied is True
+    assert claims[0].location == "column: traction"
+
+    from exposure_select.rubric import Applicant
+    app = Applicant(id="G1", github="octocat",
+                    signals={"github": {"ok": True, "repo_text": "an inference runtime"}},
+                    artifacts=[{"url": "https://p.example.com", "ok": True,
+                               "body": "we charge $40/mo", "title": "Pricing"}],
+                    website="https://p.example.com")
+    fetched = artifact_spans(app)
+    assert {s.source_type for s in fetched} == {"github", "website"}
+    assert all(s.applicant_supplied is False for s in fetched)
+
+
+def test_malformed_or_unreadable_attachments_are_reported_not_dropped():
+    """A garbled PDF, and a file nobody can match to an applicant, must both
+    surface as an explicit reason to the reviewer — never raise, never
+    silently vanish, and never get attached to the wrong person. An
+    unrecognised *document type* (id resolved, filename says nothing about
+    which kind of PDF it is) is not a safety issue and safely falls back to
+    other_pdf — only applicant identity is allowed to block ingestion."""
+    from exposure_select.rubric import Applicant
+    junk = b"this is not a pdf, just some bytes pretending to be one " * 5
+    report = attach_documents(
+        [Applicant(id="A0001")],
+        [{"filename": "A0001-cv.pdf", "data": junk},
+         {"filename": "ZZZZ-linkedin.pdf", "data": _make_pdf(["hello"])},
+         {"filename": "A0001-mystery.pdf", "data": _make_pdf(["hello"])}])
+    assert [m["filename"] for m in report["matched"]] == ["A0001-mystery.pdf"]
+    assert report["matched"][0]["source_type"] == "other_pdf"
+    assert len(report["unreadable"]) == 1
+    assert report["unreadable"][0]["id"] == "A0001"
+    assert "unreadable" in report["unreadable"][0]["reason"].lower()
+    assert len(report["unmatched"]) == 1
+    assert report["unmatched"][0]["filename"] == "ZZZZ-linkedin.pdf"
+    assert "applicant" in report["unmatched"][0]["reason"].lower()
+
+    # Pipeline.load must not crash on a batch that includes junk attachments.
+    p, r, result = _pipeline_with_docs(
+        [{"filename": "A0001-cv.pdf", "data": junk}])
+    assert result["documents"]["unreadable"]
+    p.stage_a()  # still runs to completion
+
+
+# --- document mapping: explicit resolution over filename inference ----------
+
+def test_id_based_filename_inference_still_works():
+    """The Phase-1 convenience — a filename that starts with a known
+    applicant id — keeps resolving unassisted."""
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0042", name="Ada Acar"), Applicant(id="A0007", name="Baran Kaya")]
+    report = attach_documents(apps, [{"filename": "A0042-linkedin.pdf",
+                                      "data": _make_pdf(["hello"])}])
+    assert report["matched"] == [{"filename": "A0042-linkedin.pdf", "id": "A0042",
+                                  "source_type": "linkedin_pdf", "pages": 1,
+                                  "readable_pages": 1}]
+    cand = candidate_applicant("A0042-linkedin.pdf", [(a.id, a.name) for a in apps])
+    assert cand == {"id": "A0042", "status": "id_match", "candidates": []}
+
+
+def test_unambiguous_name_based_filename_inference_works():
+    """A real-world filename with no id in it at all — 'Ada Acar LinkedIn.pdf'
+    — must still resolve when exactly one applicant's name is in it."""
+    pairs = [("A0042", "Ada Acar"), ("A0007", "Baran Kaya")]
+    cand = candidate_applicant("Ada Acar LinkedIn.pdf", pairs)
+    assert cand == {"id": "A0042", "status": "name_match", "candidates": []}
+
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0042", name="Ada Acar"), Applicant(id="A0007", name="Baran Kaya")]
+    report = attach_documents(apps, [{"filename": "Ada Acar LinkedIn.pdf",
+                                      "data": _make_pdf(["Founder, 50k users."])}])
+    assert report["matched"][0]["id"] == "A0042"
+    app = next(a for a in apps if a.id == "A0042")
+    assert app.evidence and app.evidence[0].source_type == "linkedin_pdf"
+
+
+def test_ambiguous_name_match_does_not_silently_attach():
+    """Two applicants who share a name must never have a document guessed
+    onto one of them — this is exactly the wrong-person failure the mapping
+    step exists to prevent."""
+    pairs = [("A0001", "Ada Acar"), ("A0002", "Ada Acar")]
+    cand = candidate_applicant("Ada Acar CV.pdf", pairs)
+    assert cand["id"] is None and cand["status"] == "ambiguous"
+    assert set(cand["candidates"]) == {"A0001", "A0002"}
+
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0001", name="Ada Acar"), Applicant(id="A0002", name="Ada Acar")]
+    report = attach_documents(apps, [{"filename": "Ada Acar CV.pdf",
+                                      "data": _make_pdf(["hello"])}])
+    assert report["matched"] == []
+    assert len(report["unmatched"]) == 1
+    assert "more than one applicant" in report["unmatched"][0]["reason"]
+    assert all(not a.evidence for a in apps), \
+        "an ambiguous document must not land in anyone's evidence"
+
+
+def test_turkish_ascii_filename_matches_the_correct_diacritic_name():
+    """A filename typed with plain ASCII must still match a CSV name spelled
+    with the correct Turkish letters — ı/İ, ş, ğ, ç, ö, ü have no accent to
+    strip the way é does, so this needs an explicit equivalence, not just a
+    generic Unicode fold."""
+    pairs = [("A0001", "Sarp Aydın"), ("A0002", "Baran Kaya")]
+    for filename in ("Sarp Aydin LinkedIn.pdf", "Sarp Aydın LinkedIn.pdf",
+                     "SARP AYDIN.pdf"):
+        cand = candidate_applicant(filename, pairs)
+        assert cand == {"id": "A0001", "status": "name_match", "candidates": []}, filename
+
+
+def test_turkish_ascii_filename_matches_ozturk():
+    pairs = [("A0017", "Nil Öztürk"), ("A0038", "Emre Kaya")]
+    cand = candidate_applicant("Nil_Ozturk_resume.pdf", pairs)
+    assert cand == {"id": "A0017", "status": "name_match", "candidates": []}
+    cand = candidate_applicant("Nil Öztürk CV.pdf", pairs)
+    assert cand == {"id": "A0017", "status": "name_match", "candidates": []}
+    # surname alone must not match — only the full ASCII-or-Turkish name does
+    cand = candidate_applicant("Ozturk_resume.pdf", pairs)
+    assert cand["id"] is None and cand["status"] == "none"
+
+
+def test_turkish_ascii_filename_matches_sahin():
+    pairs = [("A0006", "Bora Şahin"), ("A0099", "Someone Else")]
+    cand = candidate_applicant("Bora Sahin - LinkedIn.pdf", pairs)
+    assert cand == {"id": "A0006", "status": "name_match", "candidates": []}
+    cand = candidate_applicant("bora sahin.pdf", pairs)
+    assert cand == {"id": "A0006", "status": "name_match", "candidates": []}
+
+
+def test_turkish_normalization_collision_stays_ambiguous():
+    """Two applicants whose names differ only by Turkish spelling collapse to
+    the same normalized form — that must still be reported as ambiguous, not
+    silently resolved to whichever happens to be first."""
+    pairs = [("A0001", "Aydın Kaya"), ("A0002", "Aydin Kaya")]
+    cand = candidate_applicant("Aydin Kaya CV.pdf", pairs)
+    assert cand["id"] is None and cand["status"] == "ambiguous"
+    assert set(cand["candidates"]) == {"A0001", "A0002"}
+
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0001", name="Aydın Kaya"), Applicant(id="A0002", name="Aydin Kaya")]
+    report = attach_documents(apps, [{"filename": "Aydin Kaya CV.pdf",
+                                      "data": _make_pdf(["hello"])}])
+    assert report["matched"] == []
+    assert len(report["unmatched"]) == 1
+    assert all(not a.evidence for a in apps)
+
+
+def test_arbitrary_filename_can_be_explicitly_assigned():
+    """'profile.pdf' names nobody and nothing — but an explicit, reviewer-
+    resolved id (what the mapping UI sends once a reviewer picks someone
+    from the dropdown) must still attach it correctly."""
+    pairs = [("A0042", "Ada Acar")]
+    cand = candidate_applicant("profile.pdf", pairs)
+    assert cand["id"] is None and cand["status"] == "none"
+
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0042", name="Ada Acar")]
+    report = attach_documents(apps, [{"filename": "profile.pdf", "id": "A0042",
+                                      "source_type": "portfolio_pdf",
+                                      "data": _make_pdf(["hello"])}])
+    assert report["matched"] == [{"filename": "profile.pdf", "id": "A0042",
+                                  "source_type": "portfolio_pdf", "pages": 1,
+                                  "readable_pages": 1}]
+
+
+def test_inferred_document_type_can_be_overridden():
+    """A filename that would infer linkedin_pdf must still take an explicit,
+    reviewer-chosen type instead — the override always wins."""
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0001", name="")]
+    assert suggest_mapping([(a.id, a.name) for a in apps], "A0001-linkedin.pdf"
+                           )["suggested_type"] == "linkedin_pdf"
+    report = attach_documents(apps, [{"filename": "A0001-linkedin.pdf", "id": "A0001",
+                                      "source_type": "cv_pdf",
+                                      "data": _make_pdf(["hello"])}])
+    assert report["matched"][0]["source_type"] == "cv_pdf"
+    assert apps[0].evidence[0].source_type == "cv_pdf"
+
+
+def test_explicit_mapping_determines_evidence_span_provenance():
+    """The final EvidenceSpan must reflect the resolved mapping — not
+    whatever the filename alone would have suggested."""
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0001", name="Someone Else"), Applicant(id="A0002", name="Right Person")]
+    # Filename inference would suggest nothing useful; the reviewer resolved
+    # it to A0002 as a résumé PDF.
+    attach_documents(apps, [{"filename": "scan007.pdf", "id": "A0002",
+                            "source_type": "resume_pdf",
+                            "data": _make_pdf(["Shipped to 9k users."])}])
+    a1, a2 = apps
+    assert a1.evidence == []
+    assert len(a2.evidence) == 1
+    span = a2.evidence[0]
+    assert span.source_type == "resume_pdf"
+    assert span.applicant_supplied is True
+    assert span.location == "page 1 of 1"
+
+
+def test_no_document_enters_evidence_without_a_resolved_applicant():
+    """Whatever the reason — ambiguous name, unknown id, unmatched filename —
+    an unresolved document must never appear in any applicant's evidence."""
+    from exposure_select.rubric import Applicant
+    apps = [Applicant(id="A0001", name="Ada Acar"), Applicant(id="A0002", name="Ada Acar"),
+           Applicant(id="A0003", name="Someone Else")]
+    attach_documents(apps, [
+        {"filename": "Ada Acar Resume.pdf", "data": _make_pdf(["ambiguous name"])},
+        {"filename": "no-idea-whose-this-is.pdf", "data": _make_pdf(["no match at all"])},
+        {"filename": "A9999-cv.pdf", "data": _make_pdf(["unknown id"])},
+    ])
+    assert all(a.evidence == [] for a in apps)
+
+
+def test_suggest_mappings_previews_without_ingesting_anything():
+    """The mapping-preview endpoint's logic must be read-only: it can be
+    called freely while a reviewer is still choosing files, before any PDF
+    bytes exist, and must never mutate applicant state."""
+    pairs = [("A0042", "Ada Acar"), ("A0007", "Baran Kaya")]
+    out = suggest_mappings(pairs, ["A0042-linkedin.pdf", "Ada Acar CV.pdf",
+                                   "Baran Kaya.pdf", "profile.pdf"])
+    by_file = {s["filename"]: s for s in out}
+    assert by_file["A0042-linkedin.pdf"]["match_status"] == "id_match"
+    assert by_file["A0042-linkedin.pdf"]["suggested_applicant_id"] == "A0042"
+    assert by_file["Ada Acar CV.pdf"]["match_status"] == "name_match"
+    assert by_file["Ada Acar CV.pdf"]["suggested_type"] == "cv_pdf"
+    assert by_file["Baran Kaya.pdf"]["suggested_applicant_id"] == "A0007"
+    assert by_file["profile.pdf"]["match_status"] == "none"
+    assert by_file["profile.pdf"]["suggested_applicant_id"] is None
+    # every suggestion has a document type — type never blocks, unlike identity
+    assert all(s["suggested_type"] for s in out)
+
+
+def test_applicant_index_matches_load_applications_ids_and_names():
+    """The mapping preview reads the CSV through load_applications itself, so
+    a suggested id can never diverge from what ingestion actually produces."""
+    from exposure_select.ingest import load_applications
+    index = applicant_index(SAMPLE.read_text(encoding="utf-8-sig"))
+    apps = load_applications(SAMPLE)
+    assert [d["id"] for d in index] == [a.id for a in apps]
+    assert [d["name"] for d in index] == [a.name for a in apps]
+
+
 def test_triage_rejects_only_on_checkable_facts():
     """A probabilistic score must never end an application on its own."""
     from exposure_select.rubric import Applicant
@@ -1079,9 +1441,22 @@ def test_web_server_imports_and_routes_are_wired():
     spec.loader.exec_module(mod)
     for route in ("/api/config", "/api/load", "/api/applicant", "/api/score",
                   "/api/queue", "/api/compose", "/api/dashboard", "/api/audit",
-                  "/api/reliability", "/api/interaction", "/api/flag"):
+                  "/api/reliability", "/api/interaction", "/api/flag",
+                  "/api/document_mapping"):
         assert route in mod.ROUTES and callable(mod.ROUTES[route])
     assert (ROOT / "web" / "index.html").is_file()
+    assert "document_types" in mod.api_config({})
+
+    # The mapping-preview endpoint end to end: CSV text in, suggestions out,
+    # nothing ingested (no Pipeline involved at all).
+    mp = mod.ROUTES["/api/document_mapping"](
+        {"csv": SAMPLE.read_text(encoding="utf-8-sig"),
+         "filenames": ["A0001-linkedin.pdf", "nobody-recognisable.pdf"]})
+    assert len(mp["applicants"]) == 160
+    assert len(mp["suggestions"]) == 2
+    by_file = {s["filename"]: s for s in mp["suggestions"]}
+    assert by_file["A0001-linkedin.pdf"]["suggested_applicant_id"] == "A0001"
+    assert by_file["nobody-recognisable.pdf"]["suggested_applicant_id"] is None
 
 
 def test_cli_refuses_to_fabricate_directions():

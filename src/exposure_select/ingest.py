@@ -7,6 +7,7 @@ import csv
 import re
 from pathlib import Path
 
+from .evidence import form_spans
 from .rubric import Applicant
 
 ALIASES = {
@@ -80,5 +81,31 @@ def load_applications(path: str | Path, text_columns: list[str] | None = None) -
             product_urls=sorted(set(urls))[:8],
             text=text,
             raw=dict(row),
+            # Every free-text answer as its own provenance-tagged span, so
+            # claim extraction can attribute back to "column: traction" and
+            # not just to an undifferentiated blob. This is additive: `text`
+            # above is built exactly as before, so anything that reads it
+            # directly (triage, tier0, the CLI's LLM prompt) is unaffected.
+            evidence=form_spans(row, text_cols),
         ))
     return apps
+
+
+def applicant_index(csv_text: str) -> list[dict]:
+    """Just the id/name pairs from a CSV, for previewing which applicant an
+    uploaded document might belong to before a full load. Goes through
+    `load_applications` itself — via a throwaway temp file, since that is
+    what it accepts — rather than re-deriving id/name resolution here, so a
+    suggestion can never name an id that the real ingest would not also
+    produce."""
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False,
+                                     encoding="utf-8") as f:
+        f.write(csv_text)
+        path = f.name
+    try:
+        apps = load_applications(path)
+    finally:
+        Path(path).unlink(missing_ok=True)
+    return [{"id": a.id, "name": a.name} for a in apps]

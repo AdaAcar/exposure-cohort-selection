@@ -87,17 +87,44 @@ a{color:#185fa5}
 <main>
 
 <section id="load" class="on">
-  <h2>Load applications</h2>
-  <p class="lead">A CSV export from whatever form tool you use — column names are matched loosely.
-  Stage A runs three passes: cheap parsing for everyone, link resolution for plausible candidates,
-  deep reading only for the uncertain band. Nothing is rejected by a score; rejection is reserved
-  for checkable facts like an empty or duplicate submission.</p>
-  <div class="card"><div class="row">
+  <h2>Load applicants</h2>
+  <p class="lead">A CSV export from whatever form tool you use — column names are matched loosely —
+  plus, optionally, documents applicants sent you directly. Stage A runs three passes: cheap parsing
+  for everyone, link resolution for plausible candidates, deep reading only for the uncertain band.
+  Nothing is rejected by a score; rejection is reserved for checkable facts like an empty or
+  duplicate submission.</p>
+  <div class="card">
+   <div class="row">
     <div><label>Applications CSV</label><input type="file" id="csv" accept=".csv"></div>
     <div><label><input type="checkbox" id="offline"> Skip link fetching (offline dry run)</label></div>
-    <button class="go" id="up">Run Stage A</button>
-  </div></div>
+   </div>
+   <div class="row" style="margin-top:2px">
+    <div style="min-width:280px">
+     <label>Applicant documents (optional)</label>
+     <input type="file" id="docs" accept=".pdf" multiple>
+    </div>
+    <div class="hint" style="max-width:46ch">LinkedIn exports, CVs, résumés, portfolios — read locally,
+     nothing is sent anywhere else. A filename like <span class="mono">A0001-linkedin.pdf</span> or
+     <span class="mono">Ada Acar CV.pdf</span> is used to suggest an applicant and document type below,
+     but nothing is attached until you confirm it — arbitrary filenames work too, just pick the
+     applicant by hand.</div>
+   </div>
+   <div id="docmap"></div>
+   <div class="row" style="margin-top:2px"><button class="go" id="up">Run Stage A</button></div>
+  </div>
   <div id="loadout"></div>
+  <div class="card"><h3>Where evidence is allowed to come from</h3>
+   <p class="hint" style="margin-bottom:8px">Every extracted claim keeps a record of which of these
+    it came from, and whether that source was applicant-supplied and unverified or something this
+    system independently fetched.</p>
+   <table><tr><th>Source</th><th>How it enters</th><th>Verification status</th></tr>
+   <tr><td>Application form</td><td>CSV column</td><td>applicant-supplied, unverified</td></tr>
+   <tr><td>LinkedIn profile PDF</td><td>uploaded document, mapped to an applicant</td><td>applicant-supplied, unverified</td></tr>
+   <tr><td>CV / résumé / portfolio PDF</td><td>uploaded document, mapped to an applicant</td><td>applicant-supplied, unverified</td></tr>
+   <tr><td>GitHub</td><td>resolved from the <span class="mono">github</span> column</td><td>independently fetched</td></tr>
+   <tr><td>Website / product URL</td><td>resolved from submitted links</td><td>independently fetched</td></tr>
+   <tr><td>Other public URL</td><td>resolved from submitted links</td><td>independently fetched</td></tr>
+   </table></div>
   <div class="card"><h3>How this scales</h3>
   <p class="hint">Human attention is a budget that grows sublinearly with applications, not a
   fraction of them. Everything outside the budget is <b>held with a reason</b>, never silently rejected.</p>
@@ -200,14 +227,136 @@ $('nav button[data-t="queue"]').onclick=async()=>{tab("queue"); if(QNAME) await 
 })();
 
 /* ---------- Stage A ---------- */
+function readAsBase64(file){return new Promise((res,rej)=>{
+ const r=new FileReader();
+ r.onload=()=>res(String(r.result).split(",").pop());
+ r.onerror=()=>rej(r.error);
+ r.readAsDataURL(file);});}
+
+function renderDocReport(docs){
+ if(!docs) return "";
+ const n=docs.matched.length+docs.unmatched.length+docs.unreadable.length;
+ if(!n) return "";
+ const rows=(title,items,cls)=>items.length?`<div class="${cls}" style="margin-top:6px">
+   <b>${esc(title)} (${items.length})</b><br>${items.map(d=>
+    `${esc(d.filename)}${d.id?` → ${esc(d.id)}`:""} — ${esc(d.reason||
+      `${d.source_type}, ${d.readable_pages}/${d.pages} page(s) readable`)}`).join("<br>")}</div>`:"";
+ return `<div class="card"><h3>Documents</h3>`
+  +rows("Attached",docs.matched,"ok")
+  +rows("Could not read text from",docs.unreadable,"amb")
+  +rows("Not attached",docs.unmatched,"note")
+  +`</div>`;
+}
+
+/* ---------- document -> applicant mapping (suggest, then explicit resolution) ----------
+   Reviewer picks are kept per file across "add more files" re-selections: browsers hand
+   back a brand new FileList every time #docs changes, so a file that's still selected is
+   a different File object with the same identity — filename + size + lastModified is as
+   stable an identity as the File API exposes, and is enough to survive a session (never
+   written anywhere persistent, so a page reload clears it, same as everything else here). */
+const DOC_TYPE_LABELS={linkedin_pdf:"LinkedIn PDF", cv_pdf:"CV PDF", resume_pdf:"Résumé PDF",
+ portfolio_pdf:"Portfolio PDF", other_pdf:"Other document"};
+let DOCFILES=[], DOCMAP_APPLICANTS=[], DOCMAP_CSV_KEY=null;
+const DOCMAP_STATE=new Map(); // fileKey -> {id, source_type, match_status, candidates}
+
+const fileKey=f=>`${f.name}::${f.size}::${f.lastModified}`;
+
+async function refreshDocMap(){
+ DOCFILES=[...($("#docs").files||[])];
+ if(!DOCFILES.length){$("#docmap").innerHTML="";return;}
+ const csvFile=$("#csv").files[0];
+ if(!csvFile){$("#docmap").innerHTML=`<div class="hint" style="margin-top:8px">Choose the applications
+   CSV first so these documents can be matched to an applicant.</div>`;return;}
+
+ // A different CSV means a different applicant pool — ids a prior mapping
+ // pointed at may no longer exist or may mean someone else, so start over
+ // rather than carry stale selections across an unrelated batch.
+ const ck=fileKey(csvFile);
+ if(ck!==DOCMAP_CSV_KEY){DOCMAP_STATE.clear();DOCMAP_CSV_KEY=ck;}
+
+ const needSuggestion=DOCFILES.filter(f=>!DOCMAP_STATE.has(fileKey(f)));
+ if(needSuggestion.length){
+  $("#docmap").innerHTML=`<div class="hint" style="margin-top:8px">Matching documents to applicants…</div>`;
+  let j;
+  try{j=await post("/api/document_mapping",{csv:await csvFile.text(),filenames:needSuggestion.map(f=>f.name)});}
+  catch(e){$("#docmap").innerHTML=`<div class="note">${esc(e.message)}</div>`;return;}
+  DOCMAP_APPLICANTS=j.applicants||[];
+  const byFile=Object.fromEntries((j.suggestions||[]).map(s=>[s.filename,s]));
+  needSuggestion.forEach(f=>{
+   const s=byFile[f.name]||{match_status:"none",candidates:[],suggested_type:"other_pdf"};
+   DOCMAP_STATE.set(fileKey(f),{
+    id:(s.match_status==="id_match"||s.match_status==="name_match")?s.suggested_applicant_id:"",
+    source_type:s.suggested_type||"other_pdf",
+    match_status:s.match_status,
+    candidates:s.candidates||[],
+   });
+  });
+ }
+ renderDocMap();
+}
+$("#csv").onchange=refreshDocMap;
+$("#docs").onchange=refreshDocMap;
+
+function renderDocMap(){
+ const appOptions=sel=>`<option value="">— choose —</option>`+DOCMAP_APPLICANTS.map(a=>
+  `<option value="${esc(a.id)}" ${a.id===sel?"selected":""}>${esc(a.name||a.id)} / ${esc(a.id)}</option>`).join("");
+ const typeOptions=sel=>(CFG.document_types||Object.keys(DOC_TYPE_LABELS)).map(t=>
+  `<option value="${esc(t)}" ${t===sel?"selected":""}>${esc(DOC_TYPE_LABELS[t]||t)}</option>`).join("");
+ const rows=DOCFILES.map((f,i)=>{
+  const st=DOCMAP_STATE.get(fileKey(f))||{id:"",source_type:"other_pdf",match_status:"none",candidates:[]};
+  const hint=st.match_status==="ambiguous"
+   ?`<div class="hint" style="color:var(--warn)">matches more than one applicant: ${
+      st.candidates.map(c=>`${esc(c.name||c.id)} (${esc(c.id)})`).join(", ")} — pick one</div>`
+   :st.match_status==="none"?`<div class="hint">no filename match — choose the applicant</div>`
+   :`<div class="hint">suggested from the filename — check it's right</div>`;
+  return `<tr data-idx="${i}"><td class="mono">${esc(f.name)}</td>
+   <td><select class="map-app">${appOptions(st.id)}</select>${hint}</td>
+   <td><select class="map-type">${typeOptions(st.source_type)}</select></td>
+   <td class="map-status"></td></tr>`;
+ }).join("");
+ $("#docmap").innerHTML=`<div class="card"><h3>Match documents to applicants</h3>
+  <p class="hint" style="margin-bottom:8px">Filename matches are suggestions, not decisions — confirm or
+   change both columns. A document is never attached until its applicant is explicitly resolved here.
+   Selections are kept if you add more files.</p>
+  <table><tr><th>File</th><th>Applicant</th><th>Document type</th><th>Status</th></tr>${rows}</table></div>`;
+ $$("#docmap select.map-app,#docmap select.map-type").forEach(sel=>sel.onchange=()=>{
+  const tr=sel.closest("tr"), f=DOCFILES[Number(tr.dataset.idx)];
+  const cur=DOCMAP_STATE.get(fileKey(f))||{match_status:"none",candidates:[]};
+  DOCMAP_STATE.set(fileKey(f),{...cur,
+   id:tr.querySelector(".map-app").value, source_type:tr.querySelector(".map-type").value});
+  updateDocMapStatus(tr);
+ });
+ $$("#docmap tr[data-idx]").forEach(updateDocMapStatus);
+}
+
+function updateDocMapStatus(tr){
+ const ready=tr.querySelector(".map-app").value!=="";
+ tr.querySelector(".map-status").innerHTML=ready?
+  '<span class="pill hot">Ready</span>':'<span class="pill amb">Needs applicant</span>';
+}
+
 $("#up").onclick=async()=>{const f=$("#csv").files[0]; if(!f){alert("choose a CSV");return;}
  busy($("#up"),true);
- try{const j=await post("/api/load",{csv:await f.text(),offline:$("#offline").checked});
+ try{
+  // Only a row whose applicant has been explicitly resolved — by an
+  // unambiguous filename match the reviewer left in place, or by hand — is
+  // sent for ingestion. Anything left unresolved is reported, never guessed.
+  const skipped=[], resolved=[];
+  for(const tr of $$("#docmap tr[data-idx]")){
+   const file=DOCFILES[Number(tr.dataset.idx)];
+   const id=tr.querySelector(".map-app").value;
+   const source_type=tr.querySelector(".map-type").value;
+   if(!id){skipped.push({filename:file.name,reason:"no applicant selected in the mapping table above"});continue;}
+   resolved.push({filename:file.name,id,source_type,data_b64:await readAsBase64(file)});
+  }
+  const j=await post("/api/load",{csv:await f.text(),offline:$("#offline").checked,documents:resolved});
+  j.documents.unmatched=[...skipped,...j.documents.unmatched];
   ROWS=j.table; DASH=j.dashboard; QCOUNTS=j.queues;
   renderFunnel(j.funnel,j.dashboard); renderTable(); enable();
   const bh=j.funnel.band_health;
   $("#loadout").innerHTML=
-   (j.modality_biased.length?`<div class="note"><b>Gate may be modality-biased on ${j.modality_biased.join(", ")}.</b>
+   renderDocReport(j.documents)
+   +(j.modality_biased.length?`<div class="note"><b>Gate may be modality-biased on ${j.modality_biased.join(", ")}.</b>
      Applicants whose evidence lives there are advancing disproportionately less.</div>`:
     `<div class="ok">Triage looks modality-neutral — no evidence type is being filtered out disproportionately.</div>`)
    +(bh.ok?"":`<div class="note">${bh.warnings.map(esc).join("<br>")}</div>`)
@@ -380,10 +529,19 @@ async function openApplicant(id){
    ${(pr.counter_evidence||[]).filter(Boolean).length?`<div class="hint" style="color:var(--warn);margin-top:3px"><b>Counter-evidence:</b> ${pr.counter_evidence.filter(Boolean).map(esc).join(" · ")}</div>`:""}
    ${pr.uncertainty!=null?`<div class="hint">uncertainty ${pr.uncertainty}</div>`:""}
    ${scale("quality",qd.key,a.quality[qd.key])}${itemState(qd.key)}</div>`;}).join("");
+ const sourceBadge=c=>`<span class="tag ${c.applicant_supplied?"amb":""}">${esc(c.source_type||"application_form")}</span>
+   ${c.applicant_supplied?'<span class="hint">unverified</span>':'<span class="hint">fetched</span>'}
+   ${c.location?`<div class="hint">${esc(c.location)}</div>`:""}`;
  const claims=(p.claims||[]).map(c=>`<tr><td>${esc(c.text)}</td><td><span class="tag">${esc(c.claim_type)}</span></td>
    <td><span class="tag ${c.status==="contradicted"?"bad":c.status==="verified"?"hot":""}">${esc(c.status)}</span></td>
    <td class="mono">${c.ownership_confidence}</td>
+   <td>${sourceBadge(c)}</td>
    <td class="hint">${esc((c.context||"").slice(0,150))}${c.negated?' <span class="tag bad">negated</span>':""}${c.third_party?' <span class="tag bad">third party</span>':""}</td></tr>`).join("");
+ const evSources=(p.evidence_sources||[]).map(s=>`<tr>
+   <td><span class="tag ${s.applicant_supplied?"amb":""}">${esc(s.source_type)}</span></td>
+   <td>${esc(s.source_label||"")}</td><td>${esc(s.location||"")}</td>
+   <td>${s.applicant_supplied?"applicant-supplied, unverified":"independently fetched"}</td>
+   <td>${s.ok?"":`<span class="tag bad">${esc(s.error||"unreadable")}</span>`}</td></tr>`).join("");
  const pos=QIDS.indexOf(a.id);
  const posLabel=pos>=0?`${pos+1} of ${QIDS.length} in <b>${esc(QUEUE_LABELS[QNAME]||QNAME||"queue")}</b>`:
    `not in the current queue`;
@@ -407,7 +565,12 @@ async function openApplicant(id){
     ${(p.missing_evidence||[]).length?`<div class="hint" style="margin-top:7px"><b>Missing:</b> ${p.missing_evidence.map(esc).join(" · ")}</div>`:""}
     <details><summary>${(p.claims||[]).length} extracted claims with provenance</summary>
      <div class="scroll" style="max-height:250px;margin-top:6px"><table>
-     <tr><th>Claim</th><th>Type</th><th>Status</th><th>Own.</th><th>Context</th></tr>${claims}</table></div></details>
+     <tr><th>Claim</th><th>Type</th><th>Status</th><th>Own.</th><th>Source</th><th>Context</th></tr>${claims}</table></div></details>
+    <details><summary>${(p.evidence_sources||[]).length} evidence sources</summary>
+     <div class="hint" style="margin:6px 0">Where every span of text behind this dossier came from —
+      applicant-supplied documents are never treated as independently verified.</div>
+     <div class="scroll" style="max-height:220px"><table>
+     <tr><th>Type</th><th>Label</th><th>Location</th><th>Status</th><th></th></tr>${evSources}</table></div></details>
     <details><summary>artifacts &amp; full answers</summary>
      <div class="hint">${(p.artifacts||[]).map(x=>`<a href="${esc(x.url)}" target="_blank">${esc(x.modality||"link")}</a>${x.ok?"":" (dead)"}`).join(" · ")}</div>
      <div class="hint mono" style="margin-top:6px">${esc(a.text)}</div></details></div>

@@ -20,7 +20,7 @@ REQUIRED = ["rubric.yaml", "README.md", "pyproject.toml",
             "src/exposure_select/triage.py", "src/exposure_select/qualify.py",
             "src/exposure_select/robust.py", "src/exposure_select/compare.py",
             "src/exposure_select/store.py", "src/exposure_select/interactions.py",
-            "src/exposure_select/pipeline.py",
+            "src/exposure_select/pipeline.py", "src/exposure_select/evidence.py",
             "tests/test_all.py",
             "run.py", "serve.py", "web/index.html", "_bootstrap.py", "pack.sh",
             ]
@@ -55,18 +55,18 @@ print(f"files: all {len(required)} present" + (" (flat layout)" if FLAT else "")
 
 from _bootstrap import ensure_importable  # noqa: E402
 
-for dep in ("numpy", "yaml", "requests"):
+for dep in ("numpy", "yaml", "requests", "pypdf"):
     try:
         importlib.import_module(dep)
     except ImportError:
-        print(f"MISSING DEPENDENCY: {dep} — run `pip install numpy pyyaml requests`")
+        print(f"MISSING DEPENDENCY: {dep} — run `pip install numpy pyyaml requests pypdf`")
         sys.exit(1)
-print("dependencies: numpy, pyyaml, requests present")
+print("dependencies: numpy, pyyaml, requests, pypdf present")
 
 how = ensure_importable(ROOT)
 for mod in ("rubric", "ingest", "enrich", "tier0", "rubric_score", "geometry",
             "metric", "select", "report", "cli", "measurement", "reliability",
-            "ablation"):
+            "ablation", "evidence"):
     importlib.import_module(f"exposure_select.{mod}")
 print(f"imports: all modules load ({how})")
 

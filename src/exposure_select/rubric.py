@@ -116,6 +116,8 @@ class Applicant:
     signals: dict = field(default_factory=dict)
     artifacts: list[dict] = field(default_factory=list)
     evidence_spans: list[dict] = field(default_factory=list)
+    evidence: list = field(default_factory=list)      # EvidenceSpan: text + provenance
+    attachments: list[dict] = field(default_factory=list)  # uploaded document summaries
     claims: list = field(default_factory=list)
     stage: str = "intake"            # intake | triage | qualification | qualified | cohort
     triage_state: str = ""

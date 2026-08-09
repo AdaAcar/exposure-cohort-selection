@@ -28,7 +28,7 @@ SCHEMA_VERSION = 1
 class Versions:
     rubric_version: int = 2
     model_version: str = "none"
-    evidence_version: str = ""
+    evidence_version: str = "v1-multi-source"
     geometry_version: str = "v4"
     triage_version: str = "v1"
 

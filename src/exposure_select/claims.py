@@ -94,7 +94,10 @@ def _num(raw: str, mult: str | None) -> float:
 class Claim:
     text: str
     claim_type: str = "other"
-    source: str = "application"            # where the applicant said it
+    source: str = "application"            # human-readable label for where this was said
+    source_type: str = "application_form"  # one of evidence.SOURCE_TYPES
+    applicant_supplied: bool = True        # True unless independently fetched (github/website/url)
+    location: str = ""                     # "column: traction", "page 2 of 3", ...
     supporting_sources: list = field(default_factory=list)
     status: str = "self_asserted"
     ownership_confidence: float = 0.5      # is this THEIR achievement?
@@ -241,8 +244,16 @@ def credibility(claims: list[Claim], access: dict) -> dict:
 def research_pack(app, summary: str = "") -> dict:
     """The reviewer-facing dossier. Everything a human needs to confirm or
     overturn a proposed score, in one object, with provenance on every line."""
-    claims = detect_duplicates(app.claims if getattr(app, "claims", None)
-                               else extract_claims(app.text))
+    from .evidence import EvidenceSpan, attribute
+
+    spans = getattr(app, "evidence", None) or [
+        EvidenceSpan(text=app.text or "", source_type="application_form",
+                     source_label="application form", applicant_supplied=True)]
+    if getattr(app, "claims", None):
+        claims = detect_duplicates(app.claims)  # already attributed in triage pass 1
+    else:
+        claims = detect_duplicates(extract_claims(app.text))
+        attribute(claims, spans)
     arts = app.artifacts
     acc = accessibility(arts, claims)
     cred = credibility(claims, acc)
@@ -263,8 +274,12 @@ def research_pack(app, summary: str = "") -> dict:
         "credibility": cred,
         "agency_evidence": [c.context for c in claims if c.agency_signal][:5],
         "missing_evidence": _missing(app, claims, acc),
-        "provenance": {"source": "application form + resolved links",
-                       "claims_from": "deterministic extraction (no model)"},
+        "evidence_sources": [s.to_dict() for s in spans],
+        "attachments": getattr(app, "attachments", []),
+        "provenance": {
+            "claims_from": "deterministic extraction (no model)",
+            "source_types_present": sorted({s.source_type for s in spans if s.ok}),
+        },
     }
 
 

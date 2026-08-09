@@ -56,6 +56,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .claims import detect_duplicates, extract_claims, research_pack
+from .evidence import EvidenceSpan, attribute
 
 FEATURES = ["form_completeness", "has_resolvable_links", "artifact_breadth",
             "quantified_claims", "agency_language", "recent_activity",
@@ -96,6 +97,14 @@ def pass1_features(app, seen_fingerprints: set) -> dict:
     words = len(text.split())
     urls = [u for u in ([app.website] + list(app.product_urls)) if u]
     claims = detect_duplicates(extract_claims(text))
+    # `text` is the whole corpus (form answers, plus any applicant-uploaded
+    # PDF text folded in at load time) so extraction itself is unchanged from
+    # before evidence spans existed — CSV-only applicants get byte-identical
+    # claims. This only attaches, per claim, which span it actually came from.
+    spans = app.evidence or [EvidenceSpan(text=text, source_type="application_form",
+                                          source_label="application form",
+                                          applicant_supplied=True)]
+    attribute(claims, spans)
     app.claims = claims
     quantified = [c for c in claims if c.quantity and not c.negated and not c.third_party]
 

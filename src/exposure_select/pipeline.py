@@ -23,6 +23,7 @@ import numpy as np
 from .claims import research_pack
 from .compare import build_standard_cohorts, compare_cohorts
 from .enrich import derive_signals, enrich
+from .evidence import artifact_spans, attach_documents
 from .ingest import load_applications
 from .qualify import (apply_proposals, disagreement_table, dual_review_sample,
                       qualified_set)
@@ -48,17 +49,22 @@ class Pipeline:
         self.timings: dict = {}
 
     # -- Stage A ----------------------------------------------------------
-    def load(self, csv_path_or_text, is_text=False) -> dict:
+    def load(self, csv_path_or_text, is_text=False, documents=None) -> dict:
+        """`documents` is an optional list of applicant-supplied PDFs
+        (LinkedIn export, CV/resume) — see evidence.attach_documents. CSV-only
+        callers pass nothing and get exactly the old behaviour."""
         t0 = time.time()
         if is_text:
             tmp = self.out / "_upload.csv"
             tmp.write_text(csv_path_or_text, encoding="utf-8")
             csv_path_or_text = tmp
         self.apps = load_applications(csv_path_or_text)
+        doc_report = attach_documents(self.apps, documents) if documents else \
+            {"matched": [], "unmatched": [], "unreadable": []}
         for a in self.apps:
             a.stage = "triage"
         self.timings["load_s"] = round(time.time() - t0, 2)
-        return {"n": len(self.apps)}
+        return {"n": len(self.apps), "documents": doc_report}
 
     def _resolve(self, subset):
         """Pass 2 — network resolution, plausible candidates only. This is the
@@ -68,6 +74,11 @@ class Pipeline:
         for a in subset:
             for art in a.artifacts:
                 art["modality"] = classify_modality(art["url"]) if art.get("ok") else None
+            # Fold what enrich() just fetched into the same normalized shape as
+            # the form/PDF spans — provenance-tagged as independently fetched,
+            # never applicant_supplied, so it can never be mistaken for one of
+            # the applicant's own unverified statements.
+            a.evidence.extend(artifact_spans(a))
 
     def _deep(self, subset):
         """Pass 3 — the expensive read. Deterministic here; swap in a model call
