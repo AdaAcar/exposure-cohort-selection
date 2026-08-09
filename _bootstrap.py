@@ -21,7 +21,8 @@ from pathlib import Path
 MODULES = ["rubric", "ingest", "enrich", "tier0", "rubric_score", "geometry",
            "metric", "select", "report", "cli", "measurement", "reliability",
            "ablation", "claims", "triage", "qualify", "robust", "compare",
-           "store", "interactions", "pipeline", "evidence"]
+           "store", "interactions", "pipeline", "evidence",
+           "search", "research_model", "research"]
 
 
 def resolve_asset(name: str, start: Path | str | None = None) -> Path:

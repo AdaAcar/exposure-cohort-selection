@@ -532,11 +532,42 @@ async function openApplicant(id){
  const sourceBadge=c=>`<span class="tag ${c.applicant_supplied?"amb":""}">${esc(c.source_type||"application_form")}</span>
    ${c.applicant_supplied?'<span class="hint">unverified</span>':'<span class="hint">fetched</span>'}
    ${c.location?`<div class="hint">${esc(c.location)}</div>`:""}`;
+ const RESEARCH_LABELS={
+  conflict_found:["bad","a source disagrees — check this"],
+  corroboration_found:["hot","independently corroborated"],
+  partial_corroboration:["","partly corroborated"],
+  sources_blocked:["amb","sources found but not readable — verify manually"],
+  no_corroboration_found:["","nothing found — this is not evidence against"],
+  research_unavailable:["","search unavailable — not researched"],
+ };
+ const researchRow=c=>{
+  const rr=c.research;
+  if(!rr||!rr.outcome||rr.outcome==="not_researched") return "";
+  const [cls,label]=RESEARCH_LABELS[rr.outcome]||["",rr.outcome];
+  const named=(rr.findings||[]).filter(f=>f.relationship!=="irrelevant");
+  const other=(rr.findings||[]).length-named.length;
+  const bySrc=Object.fromEntries((rr.sources||[]).map(s=>[s.url,s]));
+  const sourceRows=named.map(f=>{
+   const src=bySrc[f.source_url]||{};
+   return `<div style="margin-top:6px">
+    <div><a href="${esc(f.source_url)}" target="_blank">${esc(src.title||f.source_url)}</a>
+     <span class="tag">${esc(f.relationship)}</span>
+     <span class="tag amb">independently discovered</span></div>
+    ${f.quote?`<div class="hint" style="margin-top:2px">&ldquo;${esc(f.quote)}&rdquo; — ${esc(f.location||"")}</div>`:""}
+    ${f.rationale?`<div class="hint">${esc(f.rationale)}</div>`:""}
+   </div>`;}).join("");
+  return `<tr class="researchrow"><td colspan="6">
+   <details><summary>External research — <span class="tag ${cls}">${esc(label)}</span></summary>
+    <div style="margin-top:6px">${sourceRows||'<div class="hint">no sources</div>'}</div>
+    ${other>0?`<div class="hint" style="margin-top:6px">${other} other result(s) — not relevant</div>`:""}
+    ${(rr.queries||[]).length?`<div class="hint" style="margin-top:8px">queries: ${
+      rr.queries.map(q=>`&ldquo;${esc(q)}&rdquo;`).join(" · ")}</div>`:""}
+   </details></td></tr>`;};
  const claims=(p.claims||[]).map(c=>`<tr><td>${esc(c.text)}</td><td><span class="tag">${esc(c.claim_type)}</span></td>
    <td><span class="tag ${c.status==="contradicted"?"bad":c.status==="verified"?"hot":""}">${esc(c.status)}</span></td>
    <td class="mono">${c.ownership_confidence}</td>
    <td>${sourceBadge(c)}</td>
-   <td class="hint">${esc((c.context||"").slice(0,150))}${c.negated?' <span class="tag bad">negated</span>':""}${c.third_party?' <span class="tag bad">third party</span>':""}</td></tr>`).join("");
+   <td class="hint">${esc((c.context||"").slice(0,150))}${c.negated?' <span class="tag bad">negated</span>':""}${c.third_party?' <span class="tag bad">third party</span>':""}</td></tr>${researchRow(c)}`).join("");
  const evSources=(p.evidence_sources||[]).map(s=>`<tr>
    <td><span class="tag ${s.applicant_supplied?"amb":""}">${esc(s.source_type)}</span></td>
    <td>${esc(s.source_label||"")}</td><td>${esc(s.location||"")}</td>

@@ -3,6 +3,7 @@
 Run: python -m pytest tests/ -q      (or: python tests/test_all.py)
 """
 import io
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +35,7 @@ from exposure_select.claims import (  # noqa: E402
 from exposure_select.evidence import (  # noqa: E402
     EvidenceSpan, artifact_spans, attach_documents, attribute, candidate_applicant,
     form_spans, pdf_spans, suggest_mapping, suggest_mappings)
+from exposure_select.enrich import derive_signals  # noqa: E402
 from exposure_select.ingest import applicant_index  # noqa: E402
 from exposure_select.compare import build_standard_cohorts, compare_cohorts  # noqa: E402
 from exposure_select.interactions import Interaction, InteractionLog  # noqa: E402
@@ -41,7 +43,16 @@ from exposure_select.pipeline import Pipeline, queues, scaling_projection  # noq
 from exposure_select.qualify import qualified_set  # noqa: E402
 from exposure_select.reliability import (  # noqa: E402
     halo_diagnostic, icc, krippendorff_alpha)
+from exposure_select.research import (  # noqa: E402
+    DiscoveredSource, entity_terms, generate_queries, query_allowed,
+    research_applicant, research_summary, select_consequential_claims)
+from exposure_select.research_model import (  # noqa: E402
+    ClassificationRequest, ClassificationResult, DeterministicResearchModel,
+    OllamaResearchModel, ResearchModel)
 from exposure_select.robust import counterfactuals, robust_selection  # noqa: E402
+from exposure_select.search import (  # noqa: E402
+    MockSearchProvider, NullSearchProvider, SearchHit, SearchProvider,
+    SearchResponse, normalise_query)
 from exposure_select.store import AuditEvent, Store  # noqa: E402
 from exposure_select.triage import (  # noqa: E402
     band_health, hard_reject, pass1_features, recall_check, review_budget, run_triage)
@@ -1157,6 +1168,489 @@ def test_held_applicants_always_carry_a_reason():
     for res in p.triage.values():
         if res.state in ("hold", "reject"):
             assert res.reason, f"{res.id} was set aside with no reason"
+
+
+# --- Phase 2A: bounded, claim-driven external evidence research -------------
+
+def _claim_and_app(text, name="Ada Acar"):
+    """A single applicant with claims extracted and attributed exactly as
+    triage.pass1_features does, without needing a full Pipeline run."""
+    from exposure_select.rubric import Applicant
+    app = Applicant(id="A1", name=name, text=text)
+    claims = detect_duplicates(extract_claims(text))
+    attribute(claims, [EvidenceSpan(text=text, source_type="application_form",
+                                    source_label="application form")])
+    app.claims = claims
+    return app, claims
+
+
+def _no_fetch(url, cache=None):
+    raise AssertionError("fetch should not be called when nothing was found")
+
+
+def _research_cfg(**overrides):
+    cfg = dict(load_rubric(ROOT / "rubric.yaml").research)
+    cfg.update(overrides)
+    return cfg
+
+
+def _pipeline_with_research(fixtures=None, fetch_fn=None, offline=True):
+    import tempfile
+    r = load_rubric(ROOT / "rubric.yaml")
+    r.research = {**r.research, "enabled": True, "provider": "mock"}
+    provider = MockSearchProvider(fixtures or {})
+    model = DeterministicResearchModel()
+    p = Pipeline(r, out_dir=tempfile.mkdtemp(), offline=offline,
+                research_provider=provider, research_model=model,
+                research_fetch_fn=fetch_fn or _no_fetch)
+    p.load(SAMPLE)
+    p.stage_a()
+    return p, r
+
+
+# -- search provider -----------------------------------------------------
+
+def test_mock_provider_is_deterministic_and_normalises_queries():
+    hits = [SearchHit(url="https://a.example.com", title="A", rank=1)]
+    provider = MockSearchProvider({normalise_query('"Acme" "12k users"'): hits})
+    r1 = provider.search('"Acme"   "12K Users"')
+    r2 = provider.search('"Acme" "12k users"')
+    assert r1.ok and r2.ok
+    assert [h.url for h in r1.hits] == [h.url for h in r2.hits] == ["https://a.example.com"]
+    r3 = provider.search("no such query")
+    assert r3.ok is True and r3.hits == []
+
+
+def test_null_provider_returns_no_hits():
+    resp = NullSearchProvider().search("anything")
+    assert resp.ok is True
+    assert resp.hits == []
+
+
+# -- consequential-claim selection and query generation -------------------
+
+def test_research_disabled_by_default_produces_no_research():
+    p, r = _pipeline()
+    assert r.research.get("enabled") is False
+    assert all(getattr(c, "research", None) is None
+              for a in p.apps for c in (a.claims or []))
+
+
+def test_only_consequential_claims_are_researched():
+    text = " ".join(f"Our product Venture{i} reached {1000 * (i + 1)} users in 2024."
+                    for i in range(6))
+    app, claims = _claim_and_app(text)
+    cfg = _research_cfg(max_claims=3)
+    picked = select_consequential_claims(app, cfg)
+    assert len(picked) == 3
+    assert [c.quantity for c in picked] == sorted((c.quantity for c in picked), reverse=True)
+    assert picked[0].quantity == max(c.quantity for c in claims if c.quantity)
+
+
+def test_negated_and_third_party_claims_are_never_researched():
+    """The valid claim is kept well outside claims.py's 110-character
+    context window from the negated/third-party sentences, via a plain
+    filler paragraph with no quantities in it — otherwise the window
+    bleeds backward across the sentence boundary and marks the valid claim
+    third-party too (extract_claims's context is a window in the raw text,
+    not a sentence boundary)."""
+    text = ("Our product Kestrel Labs reached 12,000 users in 2024. "
+           "This paragraph exists only to add enough plain distance in the "
+           "text that the context window used for one quantity does not "
+           "overlap with the context window used for a different quantity "
+           "mentioned later on, since the extraction window looks a fixed "
+           "number of characters in each direction around every match found. "
+           "We have not reached 50,000 users this year. "
+           "Our competitor raised 10 million dollars for 500 employees.")
+    app, claims = _claim_and_app(text)
+    negated_or_third = {c.fingerprint for c in claims if c.negated or c.third_party}
+    assert negated_or_third, "fixture must actually contain a negated/third-party claim"
+    picked = select_consequential_claims(app, _research_cfg())
+    assert picked, "fixture must actually contain a valid, pickable claim"
+    assert all(c.fingerprint not in negated_or_third for c in picked)
+
+
+def test_queries_are_bounded_per_claim_and_deduplicated():
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    cfg = _research_cfg(max_queries_per_claim=2)
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    assert 0 < len(queries) <= 2
+    assert len(queries) == len(set(normalise_query(q) for q in queries))
+
+
+def test_application_text_never_appears_in_a_query():
+    text = ("Our product Kestrel Labs reached 12,000 users in 2024, and along the "
+           "way we learned an enormous amount about distribution that nobody else "
+           "in our specific extremely niche corner of the market seems to grasp.")
+    app, claims = _claim_and_app(text)
+    cfg = _research_cfg()
+    words = text.split()
+    long_substrings = [" ".join(words[i:i + 6]) for i in range(len(words) - 6)]
+    found_any_claim = False
+    for claim in select_consequential_claims(app, cfg):
+        found_any_claim = True
+        entities = entity_terms(app, claim)
+        for q in generate_queries(app, claim, entities, cfg):
+            for sub in long_substrings:
+                assert sub.lower() not in q.lower(), (sub, q)
+    assert found_any_claim
+
+
+# -- privacy / denylist ----------------------------------------------------
+
+def test_no_query_contains_protected_or_personal_terms():
+    bad = ['"Ada Acar" pregnant', '"Kestrel Labs" religion', '"Kestrel Labs" ethnicity',
+          '"Kestrel Labs" sexual orientation', '"Kestrel Labs" disability',
+          '"Ada Acar" home address', '"Ada Acar" phone number', '"Ada Acar" divorce',
+          '"Kestrel Labs" arrest', '"Kestrel Labs" lawsuit', '"Kestrel Labs" scandal',
+          '"Ada Acar" mugshot', '"Kestrel Labs" controversy']
+    for q in bad:
+        allowed, reason = query_allowed(q, "Ada Acar")
+        assert not allowed, q
+        assert reason
+
+
+def test_no_query_is_a_bare_identity_search():
+    allowed, reason = query_allowed('"Ada Acar"', "Ada Acar")
+    assert not allowed and reason
+    allowed2, _ = query_allowed('"Ada Acar" "Kestrel Labs"', "Ada Acar")
+    assert allowed2
+
+
+# -- provider failure vs. a specific blocked source ------------------------
+
+class _FailingProvider(SearchProvider):
+    name = "failing"
+
+    def search(self, query, k=3):
+        return SearchResponse(hits=[], ok=False, error="search backend unreachable")
+
+
+class _CountingModel(DeterministicResearchModel):
+    def __init__(self):
+        self.calls = 0
+
+    def classify(self, req):
+        self.calls += 1
+        return super().classify(req)
+
+
+def test_provider_failure_is_a_neutral_research_state_not_a_finding():
+    """Corrected per review: a dead search backend must never be recorded as
+    an `inaccessible` finding about a source — it is a research-level state,
+    and the model is never even called."""
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    cfg = _research_cfg()
+    model = _CountingModel()
+    research_applicant(app, _FailingProvider(), model, cfg,
+                       fetch_fn=lambda u, c=None: {"ok": False})
+    claim = next(c for c in app.claims if getattr(c, "research", None) is not None)
+    rr = claim.research
+    assert rr.provider_ok is False
+    assert rr.provider_error
+    assert rr.findings == []
+    assert rr.sources == []
+    assert rr.outcome == "research_unavailable"
+    assert model.calls == 0
+
+
+def test_blocked_discovered_source_is_inert_outside_claim_research():
+    """Corrected per review: a blocked discovered source must not change
+    evidence accessibility or any queue in Phase 2A — it is visible only as
+    `sources_blocked` under that claim's ClaimResearch."""
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    cfg = _research_cfg()
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    fixtures = {normalise_query(q): [SearchHit(url="https://paywalled.example.com/x", title="x")]
+               for q in queries}
+    acc_before = accessibility(app.artifacts, app.claims)
+
+    research_applicant(app, MockSearchProvider(fixtures), DeterministicResearchModel(), cfg,
+                       fetch_fn=lambda u, c=None: {"ok": False, "status": 403, "error": "forbidden"})
+
+    rr = claim.research
+    assert rr.outcome == "sources_blocked"
+    assert rr.sources and rr.sources[0].blocked is True
+    assert rr.findings[0].relationship == "inaccessible"
+    acc_after = accessibility(app.artifacts, app.claims)
+    assert acc_after == acc_before
+    assert app.artifacts == []
+
+
+def test_research_does_not_change_queue_membership():
+    off, _ = _pipeline()
+    on, _ = _pipeline_with_research()
+    off_q = {name: sorted(ids) for name, ids in queues(off.table()).items()}
+    on_q = {name: sorted(ids) for name, ids in queues(on.table()).items()}
+    assert off_q == on_q
+
+
+# -- finds, fetches, and attributes evidence correctly ----------------------
+
+def test_research_finds_and_attributes_a_corroborating_source():
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    cfg = _research_cfg()
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    assert entities and entities[0] == "Kestrel Labs"
+    queries = generate_queries(app, claim, entities, cfg)
+    assert queries
+
+    page_body = ("Kestrel Labs announced today that the product has reached "
+                "12,000 users, the company said in a release.")
+    fixtures = {normalise_query(q): [SearchHit(url="https://news.example.com/kestrel",
+                                              title="Kestrel Labs update", rank=1)]
+               for q in queries}
+
+    research_applicant(app, MockSearchProvider(fixtures), DeterministicResearchModel(), cfg,
+                       fetch_fn=lambda u, c=None: {"ok": True, "status": 200,
+                                                   "title": "Kestrel Labs update",
+                                                   "body": page_body})
+
+    rr = claim.research
+    assert rr is not None and rr.searched is True
+    assert rr.outcome == "corroboration_found"
+    finding = next(f for f in rr.findings if f.relationship == "supports")
+    assert finding.quote_verified is True
+    assert finding.quote in page_body
+    assert finding.source_url == "https://news.example.com/kestrel"
+
+
+def test_discovered_span_is_marked_independently_discovered():
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    cfg = _research_cfg()
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    fixtures = {normalise_query(q): [SearchHit(url="https://news.example.com/kestrel", title="t")]
+               for q in queries}
+    research_applicant(app, MockSearchProvider(fixtures), DeterministicResearchModel(), cfg,
+                       fetch_fn=lambda u, c=None: {"ok": True, "status": 200, "title": "t",
+                                                   "body": "Kestrel Labs reported growth."})
+    discovered = [s for s in app.evidence if s.discovery == "independently_discovered"]
+    assert discovered
+    assert all(s.applicant_supplied is False for s in discovered)
+    assert all(s.source_type == "discovered_url" for s in discovered)
+
+
+def test_discovered_span_cannot_steal_attribution_from_an_applicant_claim():
+    from exposure_select.evidence import discovered_span
+    text = "We reached 12,000 users in 2024."
+    claims = detect_duplicates(extract_claims(text))
+    form_span = EvidenceSpan(text=text, source_type="application_form",
+                             source_label="application form")
+    src = DiscoveredSource(url="https://news.example.com/x", title="x", fetch_ok=True)
+    disc = discovered_span(src, "We reached 12,000 users in 2024. Independent coverage.",
+                           '"Acme" "12k users"')
+    # The discovered span is listed FIRST — if attribute() did not exclude
+    # independently-discovered spans, it would win both the substring match
+    # and the fallback default.
+    attribute(claims, [disc, form_span])
+    assert claims[0].source_type == "application_form"
+    assert claims[0].applicant_supplied is True
+
+
+# -- deterministic model ----------------------------------------------------
+
+def test_deterministic_model_never_emits_contradicts():
+    model = DeterministicResearchModel()
+    req = ClassificationRequest(
+        claim_text="grew to 12,000 users", claim_type="traction",
+        claim_context="we grew to 12,000 users", quantity=12000, unit="users",
+        entity="Kestrel Labs", source_url="https://x.example.com", source_title="x",
+        source_text="Kestrel Labs actually only had 500 users, far below what was claimed.")
+    result = model.classify(req)
+    assert result.relationship != "contradicts"
+
+
+def test_unverified_quote_is_discarded_as_fabrication():
+    class _FabricatingModel(ResearchModel):
+        name = "fabricator"
+
+        def classify(self, req):
+            return ClassificationResult("supports", 0.9, "looks right",
+                                        "this exact sentence is not in the source")
+
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    cfg = _research_cfg()
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    fixtures = {normalise_query(q): [SearchHit(url="https://x.example.com", title="x")]
+               for q in queries}
+    research_applicant(app, MockSearchProvider(fixtures), _FabricatingModel(), cfg,
+                       fetch_fn=lambda u, c=None: {"ok": True, "status": 200, "title": "x",
+                                                   "body": "Kestrel Labs is a small startup "
+                                                          "based in Berlin."})
+    finding = claim.research.findings[0]
+    assert finding.relationship == "irrelevant"
+    assert finding.quote_verified is False
+    assert finding.quote == ""
+
+
+def test_ollama_model_degrades_cleanly_when_unreachable():
+    """No real Ollama server is required for this suite — an unreachable
+    endpoint must fail closed into 'inaccessible', never raise."""
+    model = OllamaResearchModel(url="http://127.0.0.1:1", timeout=1.0)
+    req = ClassificationRequest(
+        claim_text="grew to 12,000 users", claim_type="traction",
+        claim_context="we grew to 12,000 users", quantity=12000, unit="users",
+        entity="Kestrel Labs", source_url="https://x.example.com", source_title="x",
+        source_text="Kestrel Labs reported strong growth.")
+    result = model.classify(req)
+    assert result.relationship == "inaccessible"
+    assert result.rationale
+
+
+# -- research never mutates claim state, and absence is neutral ------------
+
+def test_research_never_writes_claim_status_or_supporting_sources():
+    off, r = _pipeline()
+    cfg = r.research
+    app = next((a for a in off.apps if select_consequential_claims(a, cfg)), None)
+    assert app is not None, "sample data must contain at least one consequential claim"
+    claim = select_consequential_claims(app, cfg)[0]
+    before_status = claim.status
+    before_supporting = list(claim.supporting_sources)
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    fixtures = {normalise_query(q): [SearchHit(url="https://news.example.com/found", title="t")]
+               for q in queries}
+    page = f"{entities[0] if entities else ''} reported strong growth this year."
+    research_applicant(app, MockSearchProvider(fixtures), DeterministicResearchModel(), cfg,
+                       fetch_fn=lambda u, c=None: {"ok": True, "status": 200, "title": "t",
+                                                   "body": page})
+    assert claim.status == before_status
+    assert claim.supporting_sources == before_supporting
+    assert claim.research is not None
+
+
+def test_no_corroboration_does_not_change_credibility():
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    acc_before = accessibility(app.artifacts, app.claims)
+    cred_before = credibility(app.claims, acc_before)
+    research_applicant(app, MockSearchProvider({}), DeterministicResearchModel(),
+                       _research_cfg(), fetch_fn=_no_fetch)
+    claim = next(c for c in app.claims if getattr(c, "research", None) is not None)
+    assert claim.research.outcome == "no_corroboration_found"
+    acc_after = accessibility(app.artifacts, app.claims)
+    cred_after = credibility(app.claims, acc_after)
+    assert acc_after == acc_before
+    assert cred_after == cred_before
+
+
+def test_discovered_sources_never_enter_artifacts_or_applicant_text():
+    off, r = _pipeline()
+    cfg = r.research
+    app = next((a for a in off.apps if select_consequential_claims(a, cfg)), None)
+    assert app is not None
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    assert queries
+    fixtures = {normalise_query(q): [SearchHit(url="https://news.example.com/found", title="t")]
+               for q in queries}
+
+    before_artifacts = list(app.artifacts)
+    before_text = app.text
+    before_corpus = derive_signals(app)["corpus"]
+
+    research_applicant(app, MockSearchProvider(fixtures), DeterministicResearchModel(), cfg,
+                       fetch_fn=lambda u, c=None: {"ok": True, "status": 200, "title": "t",
+                                                   "body": "irrelevant filler text about "
+                                                          "something else entirely."})
+
+    assert app.artifacts == before_artifacts
+    assert app.text == before_text
+    assert derive_signals(app)["corpus"] == before_corpus
+    assert any(s.discovery == "independently_discovered" for s in app.evidence)
+
+
+# -- non-interference at the whole-Pipeline level ---------------------------
+
+def test_research_does_not_change_review_worthiness_or_triage_state():
+    off, _ = _pipeline()
+    on, _ = _pipeline_with_research()
+    off_map = {i: (r.state, round(r.review_worthiness, 6)) for i, r in off.triage.items()}
+    on_map = {i: (r.state, round(r.review_worthiness, 6)) for i, r in on.triage.items()}
+    assert off_map == on_map
+
+
+def test_research_does_not_change_credibility_or_accessibility():
+    off, _ = _pipeline()
+    on, _ = _pipeline_with_research()
+    off_map = {a.id: ((a.signals.get("research_pack") or {}).get("accessibility"),
+                      (a.signals.get("research_pack") or {}).get("credibility"))
+              for a in off.apps}
+    on_map = {a.id: ((a.signals.get("research_pack") or {}).get("accessibility"),
+                     (a.signals.get("research_pack") or {}).get("credibility"))
+             for a in on.apps}
+    assert off_map == on_map
+
+
+def test_research_does_not_change_qualification():
+    off, r = _pipeline()
+    on, _ = _pipeline_with_research()
+    off.stage_b_propose()
+    on.stage_b_propose()
+    off_pool, on_pool = off.review_pool(), on.review_pool()
+    off_rows = [{"id": a.id, "directions": {k: 2.0 for k in r.direction_keys},
+                "quality": {k: 3.0 for k in r.quality_keys}} for a in off_pool]
+    on_rows = [{"id": a.id, "directions": {k: 2.0 for k in r.direction_keys},
+               "quality": {k: 3.0 for k in r.quality_keys}} for a in on_pool]
+    off.apply_scores(off_rows, "t")
+    on.apply_scores(on_rows, "t")
+    off_n = qualified_set(off_pool, r)["n_qualified"]
+    on_n = qualified_set(on_pool, r)["n_qualified"]
+    assert off_n == on_n == len(off_pool) == len(on_pool)
+
+
+# -- reviewer-facing pack, config exposure, and packaging hygiene -----------
+
+def test_research_pack_includes_research_summary():
+    from exposure_select.claims import research_pack
+    app, claims = _claim_and_app("Our product Kestrel Labs reached 12,000 users in 2024.")
+    pack = research_pack(app)
+    assert "research" in pack
+    assert pack["research"]["n_claims_researched"] == 0
+
+    cfg = _research_cfg()
+    claim = select_consequential_claims(app, cfg)[0]
+    entities = entity_terms(app, claim)
+    queries = generate_queries(app, claim, entities, cfg)
+    fixtures = {normalise_query(q): [] for q in queries}
+    research_applicant(app, MockSearchProvider(fixtures), DeterministicResearchModel(), cfg,
+                       fetch_fn=_no_fetch)
+
+    pack2 = research_pack(app)
+    assert pack2["research"]["n_claims_researched"] == 1
+    assert pack2["research"]["outcomes"].get("no_corroboration_found") == 1
+    claim_dict = next(c for c in pack2["claims"] if c["fingerprint"] == claim.fingerprint)
+    assert claim_dict["research"]["outcome"] == "no_corroboration_found"
+
+
+def test_api_config_exposes_research_enabled_flag():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_serve_research_cfg", ROOT / "serve.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfg = mod.api_config({})
+    assert cfg.get("research_enabled") is False
+
+
+def test_no_provider_sdk_is_imported_in_the_research_path():
+    src_dir = ROOT / "src" / "exposure_select"
+    if not src_dir.is_dir():
+        src_dir = ROOT
+    banned = re.compile(r"\bimport anthropic\b|\bimport openai\b|"
+                        r"ANTHROPIC_API_KEY|OPENAI_API_KEY", re.I)
+    for name in ("search.py", "research_model.py", "research.py"):
+        text = (src_dir / name).read_text(encoding="utf-8")
+        assert not banned.search(text), name
 
 
 # --- Stage B: qualification --------------------------------------------------

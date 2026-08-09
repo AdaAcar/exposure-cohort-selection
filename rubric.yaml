@@ -257,3 +257,24 @@ robustness:
   codings: [linear, convex, concave, wide_zero]
   robust_admit: 0.85
   near_miss_floor: 0.10
+
+# --------------------------------------------------------------------------
+# Phase 2A — bounded, claim-driven external evidence research. Read-only:
+# nothing here writes a score, a claim status, or a triage feature (see
+# TODO.md). Off by default, and safe even if flipped on: "provider: null"
+# means no external request is ever made, and Phase 2A ships no real
+# network SearchProvider at all — enabling this key cannot cause a live
+# network call unless code explicitly injects a provider (tests only).
+research:
+  enabled: false
+  provider: "null"                  # null | mock  (mock needs fixtures supplied in code)
+  model: "deterministic"            # deterministic | ollama
+  max_applicants: 25
+  max_claims: 3
+  max_queries_per_claim: 3
+  max_sources_per_claim: 2
+  max_source_chars: 4000
+  min_quantity: 1000
+  material_types: [revenue, funding, traction, audience, team, recognition]
+  ollama_url: "http://127.0.0.1:11434"
+  ollama_model: "llama3.1"

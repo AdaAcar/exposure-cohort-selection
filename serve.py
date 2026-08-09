@@ -73,6 +73,7 @@ def api_config(_):
         "scaling": scaling_projection(r.triage, sizes=(150, 500, 1500, 5000, 15000)),
         "queues": list(queues([]).keys()),
         "document_types": list(DOCUMENT_TYPES),
+        "research_enabled": bool((r.research or {}).get("enabled")),
     }
 
 

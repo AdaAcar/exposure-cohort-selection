@@ -109,6 +109,10 @@ class Claim:
     third_party: bool = False
     agency_signal: bool = False
     notes: list = field(default_factory=list)
+    research: object | None = None   # research.ClaimResearch, if researched.
+                                     # Read-only from the outside: nothing in
+                                     # this module or research.py ever writes
+                                     # `status` or `supporting_sources` from it.
 
     @property
     def fingerprint(self) -> str:
@@ -118,6 +122,8 @@ class Claim:
     def to_dict(self) -> dict:
         d = asdict(self)
         d["fingerprint"] = self.fingerprint
+        if self.research is not None:
+            d["research"] = self.research.to_dict()
         return d
 
 
@@ -245,6 +251,7 @@ def research_pack(app, summary: str = "") -> dict:
     """The reviewer-facing dossier. Everything a human needs to confirm or
     overturn a proposed score, in one object, with provenance on every line."""
     from .evidence import EvidenceSpan, attribute
+    from .research import research_summary
 
     spans = getattr(app, "evidence", None) or [
         EvidenceSpan(text=app.text or "", source_type="application_form",
@@ -274,6 +281,7 @@ def research_pack(app, summary: str = "") -> dict:
         "credibility": cred,
         "agency_evidence": [c.context for c in claims if c.agency_signal][:5],
         "missing_evidence": _missing(app, claims, acc),
+        "research": research_summary(app),
         "evidence_sources": [s.to_dict() for s in spans],
         "attachments": getattr(app, "attachments", []),
         "provenance": {

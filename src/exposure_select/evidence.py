@@ -91,9 +91,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 # Every category evidence can enter from: the form, an uploaded PDF (of any
-# recognised kind), or a link this system resolved for itself.
+# recognised kind), a link this system resolved for itself, or a page this
+# system found on its own through bounded external research (see
+# research.py) and never was told about.
 SOURCE_TYPES = ("application_form", "linkedin_pdf", "cv_pdf", "resume_pdf",
-                "portfolio_pdf", "other_pdf", "github", "website", "public_url")
+                "portfolio_pdf", "other_pdf", "github", "website", "public_url",
+                "discovered_url")
 
 # The document-type enum a reviewer chooses from in the upload-mapping UI —
 # the subset of SOURCE_TYPES that applies to an uploaded PDF specifically.
@@ -105,7 +108,16 @@ DOCUMENT_TYPES = ("linkedin_pdf", "cv_pdf", "resume_pdf", "portfolio_pdf", "othe
 # calls LinkedIn's servers to confirm one.
 APPLICANT_SUPPLIED = {"application_form": True, "linkedin_pdf": True, "cv_pdf": True,
                       "resume_pdf": True, "portfolio_pdf": True, "other_pdf": True,
-                      "github": False, "website": False, "public_url": False}
+                      "github": False, "website": False, "public_url": False,
+                      "discovered_url": False}
+
+# A finer-grained provenance axis than APPLICANT_SUPPLIED's boolean: two of
+# its False cases mean different things to a reviewer. "applicant_linked"
+# is a page the applicant pointed at and this system fetched; "independently
+# discovered" is a page the applicant never mentioned at all, found by
+# bounded claim-driven research. Collapsing the two would let a discovered
+# page read as if the applicant had vouched for it.
+DISCOVERY = ("applicant_supplied", "applicant_linked", "independently_discovered")
 
 _DOC_KEYWORDS = [("linkedin", "linkedin_pdf"), ("li-profile", "linkedin_pdf"),
                  ("resume", "resume_pdf"), ("cv", "cv_pdf"), ("portfolio", "portfolio_pdf")]
@@ -122,10 +134,17 @@ class EvidenceSpan:
     applicant_supplied: bool = True
     ok: bool = True              # extraction/fetch succeeded and has content
     error: str = ""
+    discovery: str = ""          # one of DISCOVERY; defaults from applicant_supplied
+
+    def __post_init__(self):
+        if not self.discovery:
+            self.discovery = ("applicant_supplied" if self.applicant_supplied
+                              else "applicant_linked")
 
     def to_dict(self) -> dict:
         return {"source_type": self.source_type, "source_label": self.source_label,
                 "location": self.location, "applicant_supplied": self.applicant_supplied,
+                "discovery": self.discovery,
                 "ok": self.ok, "error": self.error,
                 "snippet": (self.text or "")[:200]}
 
@@ -224,13 +243,37 @@ def artifact_spans(app) -> list[EvidenceSpan]:
     return spans
 
 
+def discovered_span(source, body: str, query: str) -> EvidenceSpan:
+    """Wrap an independently-discovered page in the same normalized shape as
+    every other span. `source` is a `research.DiscoveredSource`, duck-typed
+    here rather than imported — this module has no dependency on research.py,
+    and never will, since research.py is what depends on this one.
+    `applicant_supplied=False` and `discovery="independently_discovered"`
+    together mark evidence the applicant never mentioned, never conflated
+    with a link they submitted themselves."""
+    return EvidenceSpan(
+        text=body, source_type="discovered_url", source_label=source.url,
+        location=f"found via search: {query}", applicant_supplied=False,
+        discovery="independently_discovered",
+        ok=bool(getattr(source, "fetch_ok", False)),
+        error=getattr(source, "error", "") or "")
+
+
 def attribute(claims, spans: list[EvidenceSpan]) -> None:
     """Stamp each claim with the provenance of the span its matched text came
     from, in place. A claim's `text` is a verbatim substring of the corpus it
     was extracted from, so it is normally a verbatim substring of exactly one
     span; the rare case (a quantity straddling two joined spans) falls back
-    to the first readable span rather than leaving a claim unattributed."""
-    ok_spans = [s for s in spans if s.ok and s.text]
+    to the first readable span rather than leaving a claim unattributed.
+
+    Independently-discovered spans are deliberately excluded from matching
+    here, from both the substring search and the fallback default — even
+    when a claim's exact wording happens to also appear inside a page this
+    system found on its own, that page did not originate the claim, and
+    attributing to it would silently launder an applicant's own unverified
+    statement into something that looks independently sourced."""
+    ok_spans = [s for s in spans if s.ok and s.text
+               and s.discovery != "independently_discovered"]
     default = ok_spans[0] if ok_spans else None
     for c in claims:
         span = next((s for s in ok_spans if c.text in s.text), default)

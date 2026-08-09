@@ -10,28 +10,28 @@ PROJECT.md §5; where an item touches one, the invariant is named.
 
 ---
 
-## In progress
+## Recently completed
 
 ### Phase 2A — bounded claim-driven external evidence research (read-only)
 
-**[in progress]**
+**[current]**
 
-The first working version of the external research layer. Its only goal is to
+The first working version of the external research layer. Its only goal was to
 prove that bounded, claim-driven external research produces useful, correctly
 attributed evidence. It is read-only: it writes no score, no claim status, and
 no triage feature.
 
-**Scope**
+**Scope — all delivered and verified**
 
-1. Pick up to 3 consequential claims per applicant, deterministically.
-2. Generate up to 3 safe, claim-derived search queries per claim.
-3. Search through a provider interface (`SearchProvider`).
-4. Fetch discovered pages through the existing `enrich.fetch_url`.
-5. Store them as `independently_discovered` `EvidenceSpan` objects.
-6. Classify them with `DeterministicResearchModel`.
-7. Attach `ClaimResearch` to the claim.
-8. Show the evidence under that claim in the reviewer workspace.
-9. Never affect triage, credibility, qualification, or Stage C.
+1. Pick up to 3 consequential claims per applicant, deterministically. ✓
+2. Generate up to 3 safe, claim-derived search queries per claim. ✓
+3. Search through a provider interface (`SearchProvider`). ✓
+4. Fetch discovered pages through the existing `enrich.fetch_url`. ✓
+5. Store them as `independently_discovered` `EvidenceSpan` objects. ✓
+6. Classify them with `DeterministicResearchModel`. ✓
+7. Attach `ClaimResearch` to the claim. ✓
+8. Show the evidence under that claim in the reviewer workspace. ✓
+9. Never affect triage, credibility, qualification, or Stage C. ✓
 
 **New files**
 
@@ -91,11 +91,36 @@ no triage feature.
 **Bounds** — ≤3 claims, ≤3 queries per claim, ≤9 searches and ≤6 fetches per
 applicant, ≤25 applicants per round, all plain constants from `rubric.yaml`.
 
-**Done when** — the suite stays offline and dependency-free, and the
-non-interference tests pass: running the pipeline with `research.enabled`
-false and true produces identical `review_worthiness`, `triage_state`,
-`accessibility`, `credibility`, `derive_signals` corpus, `_missing`, and
-queue membership.
+**Verified (2026-08-09)**
+
+- Full suite: **134/134 passing**, standalone (`python tests/test_all.py`) and
+  dependency-free of any new package — the environment has no `pytest`
+  installed, so this is the runner that matters here.
+- The 11 non-interference / neutrality tests re-run in isolation, all green:
+  `research.enabled` false vs. true produces identical `review_worthiness`,
+  `triage_state`, `accessibility`, `credibility`, `derive_signals` corpus,
+  `_missing`, and queue membership; a search-provider failure produces zero
+  findings/sources (`research_unavailable`), never an `inaccessible` finding;
+  a blocked discovered source changes neither `accessibility` nor any queue;
+  no discovered span can steal attribution from an applicant's own claim.
+- Manual browser smoke test against the real `serve.py` app (network
+  boundaries faked, nothing else): confirmed in the live reviewer workspace
+  that (a) an independently-discovered source renders directly under the
+  claim it corroborates, badged "independently discovered" and visually
+  distinct from the claim's own "application_form / unverified" badge; (b)
+  `research_unavailable` renders as a neutral, uncoloured tag reading "search
+  unavailable — not researched"; (c) `sources_blocked` renders as a neutral
+  amber tag reading "sources found but not readable — verify manually"; (d)
+  across all four outcomes (including `corroboration_found`) the claim's own
+  `status` stayed `self_asserted`, `supporting_sources` stayed empty, and
+  `qualification` was identical and unaffected; (e) `Queue` tab showed the
+  same 8 queues as before Phase 2A — no new queue was added.
+
+Two test-authoring bugs found and fixed along the way (missing import; a
+fixture whose two sentences sat close enough that claims.py's 110-character
+context window made a valid claim look third-party) — both were in
+`tests/test_all.py` only, confirmed by inspection not to touch any Phase 2A
+production file.
 
 ---
 
