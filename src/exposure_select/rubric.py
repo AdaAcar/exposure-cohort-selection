@@ -18,6 +18,7 @@ class Rubric:
     direction_scale: dict
     triage: dict = field(default_factory=dict)
     robustness: dict = field(default_factory=dict)
+    research: dict = field(default_factory=dict)
 
     @property
     def direction_keys(self) -> list[str]:
@@ -98,7 +99,7 @@ def load_rubric(path: str | Path = "rubric.yaml") -> Rubric:
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     return Rubric(data["directions"], data["quality"], data["policy"],
                   data.get("direction_scale", {}), data.get("triage", {}),
-                  data.get("robustness", {}))
+                  data.get("robustness", {}), data.get("research", {}))
 
 
 @dataclass

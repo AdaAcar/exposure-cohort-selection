@@ -22,12 +22,15 @@ import numpy as np
 
 from .claims import research_pack
 from .compare import build_standard_cohorts, compare_cohorts
-from .enrich import derive_signals, enrich
+from .enrich import Cache, derive_signals, enrich, fetch_url
 from .evidence import artifact_spans, attach_documents
 from .ingest import load_applications
 from .qualify import (apply_proposals, disagreement_table, dual_review_sample,
                       qualified_set)
+from .research import research_applicant, research_summary
+from .research_model import make_model
 from .robust import classify, counterfactuals, robust_selection
+from .search import make_provider
 from .select import select_batch
 from .store import AuditEvent, Store
 from .tier0 import classify_modality, modality_balance_report, run_tier0
@@ -35,13 +38,21 @@ from .triage import band_health, funnel_summary, review_budget, run_triage
 
 
 class Pipeline:
-    def __init__(self, rubric, out_dir="out", offline=False, github_token=None):
+    def __init__(self, rubric, out_dir="out", offline=False, github_token=None,
+                research_provider=None, research_model=None, research_fetch_fn=None):
         self.rubric = rubric
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.out)
         self.offline = offline
         self.github_token = github_token
+        # Injectable for tests (MockSearchProvider, a fake fetch function) —
+        # the same dependency-injection idiom triage.run_triage already uses
+        # for resolve_fn/deep_fn. Production leaves these None and builds
+        # defaults from rubric.yaml in _research, below.
+        self.research_provider = research_provider
+        self.research_model = research_model
+        self.research_fetch_fn = research_fetch_fn
         self.apps: list = []
         self.triage: dict = {}
         self.funnel: dict = {}
@@ -82,11 +93,37 @@ class Pipeline:
 
     def _deep(self, subset):
         """Pass 3 — the expensive read. Deterministic here; swap in a model call
-        and only this shrinking subset pays for it."""
+        and only this shrinking subset pays for it. Pass 3b (external
+        research, _research below) runs inside this same subset, never a
+        separate budget, and strictly before the pack is built so a
+        researched claim's findings are already there the first time a
+        reviewer opens the applicant."""
         for a in subset:
             a.signals.update(derive_signals(a))
             a.signals["summary"] = _summarise(a)
+        self._research(subset)
+        for a in subset:
             a.signals["research_pack"] = research_pack(a, a.signals["summary"])
+
+    def _research(self, subset):
+        """Pass 3b — bounded, claim-driven, read-only external evidence
+        research. Gated on `research.enabled` alone, not on `self.offline`:
+        `offline` governs applicant-submitted link resolution (`_resolve`,
+        above), and Phase 2A ships no real network SearchProvider —
+        `make_provider` with no injected fixtures always returns
+        NullSearchProvider, so flipping this on in rubric.yaml cannot cause
+        a live network call unless a provider is explicitly injected via the
+        constructor, which only tests do."""
+        cfg = self.rubric.research or {}
+        if not cfg.get("enabled"):
+            return
+        provider = self.research_provider or make_provider(cfg)
+        model = self.research_model or make_model(cfg)
+        fetch_fn = self.research_fetch_fn or fetch_url
+        cache = Cache(str(self.out / ".enrich_cache.json"))
+        max_applicants = int(cfg.get("max_applicants", 25))
+        for a in subset[:max_applicants]:
+            research_applicant(a, provider, model, cfg, fetch_fn=fetch_fn, cache=cache)
 
     def stage_a(self) -> dict:
         t0 = time.time()
@@ -250,6 +287,10 @@ class Pipeline:
         conflicts = sum(1 for p in packs if p.get("contradictions"))
         manual = sum(1 for p in packs
                      if (p.get("accessibility") or {}).get("needs_manual_verification"))
+        research_counts: dict = {}
+        for a in self.apps:
+            for outcome, n in research_summary(a).get("outcomes", {}).items():
+                research_counts[outcome] = research_counts.get(outcome, 0) + n
         return {
             "total_applications": len(self.apps),
             "automatically_processed": len(self.apps),
@@ -266,6 +307,7 @@ class Pipeline:
             "evidence_conflict_rate": round(conflicts / max(len(self.apps), 1), 3),
             "manual_verification_required": manual,
             "high_uncertainty": sum(1 for r in self.triage.values() if r.uncertain),
+            "research": research_counts,
             "timings": self.timings,
             "versions": self.store.versions.to_dict(),
         }
@@ -298,6 +340,7 @@ class Pipeline:
                 "qualified": a.id in qual_ids,
                 "unscored_items": missing,
                 "flagged": a.flagged,
+                "research_outcome": _worst_research_outcome(a),
             })
         return rows
 
@@ -321,6 +364,22 @@ def queues(rows: list[dict]) -> dict:
     browsing is not a workflow, and multiple reviewers can hold different
     queues concurrently without colliding."""
     return {name: [r["id"] for r in rows if fn(r)] for name, fn in QUEUES.items()}
+
+
+_RESEARCH_PRIORITY = ("conflict_found", "sources_blocked", "research_unavailable",
+                      "partial_corroboration", "no_corroboration_found",
+                      "corroboration_found")
+
+
+def _worst_research_outcome(app) -> str:
+    """Display-only, for the table row. Never used for gating, scoring, or a
+    queue predicate — Phase 2A adds no queue for research (see TODO.md)."""
+    outcomes = {c.research.outcome for c in (app.claims or [])
+               if getattr(c, "research", None) is not None}
+    for o in _RESEARCH_PRIORITY:
+        if o in outcomes:
+            return o
+    return ""
 
 
 def _summarise(app) -> str:
