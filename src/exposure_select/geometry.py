@@ -254,8 +254,30 @@ def soft_normalize(Z: np.ndarray, c: float | None = None) -> tuple[np.ndarray, f
     return Z / np.sqrt(c + sq)[:, None], c
 
 
+def median_bandwidth(Z: np.ndarray) -> float:
+    """The median heuristic: sigma such that the typical pair sits one sigma
+    apart. THIS IS A PROPERTY OF THE COORDINATES, NOT A CONSTANT.
+
+    Every embedding choice rescales the coordinates. Soft normalisation bounds
+    them below 1; the raw whitened geometry does not, and its natural bandwidth
+    is ~4x larger on a realistic pool. A bandwidth computed under one embedding
+    and imposed on another is not the same kernel — imposing the soft-normalised
+    sigma on raw whitened coordinates drives every off-diagonal entry to ~0.002,
+    the kernel becomes the identity, and the DPP silently degenerates to ranking
+    by quality.
+
+    So any analysis that varies the embedding must recompute this per variant.
+    That is what `sigma_scale` below is for: it perturbs the bandwidth *relative
+    to whatever is natural for these coordinates*, which is a comparable
+    quantity across embeddings in a way that an absolute sigma is not.
+    """
+    sq = np.sum((Z[:, None, :] - Z[None, :, :]) ** 2, axis=-1)
+    off = sq[~np.eye(len(Z), dtype=bool)]
+    return float(np.sqrt(max(np.median(off), 1e-9) / 2.0))
+
+
 def rbf_kernel(Z: np.ndarray, sigma: float | None = None,
-               ridge: float = 1e-3) -> tuple[np.ndarray, float]:
+               ridge: float = 1e-3, sigma_scale: float = 1.0) -> tuple[np.ndarray, float]:
     """Gaussian kernel. Strictly positive definite on distinct points at any
     dimension — which is why it is used instead of a linear Gram matrix: with
     d-1 = 7 coordinates a linear Gram has rank <= 7, so det(L_S) is identically
@@ -263,11 +285,16 @@ def rbf_kernel(Z: np.ndarray, sigma: float | None = None,
 
     The ridge keeps near-duplicate profiles from driving a residual to exactly
     zero, which would strand the greedy short of k.
+
+    `sigma_scale` multiplies the MEDIAN-HEURISTIC bandwidth and is ignored when
+    an explicit `sigma` is supplied. Bandwidth uncertainty and deliberate
+    wide/narrow kernel choices both belong on this parameter, never on an
+    absolute sigma — see median_bandwidth.
     """
     sq = np.sum((Z[:, None, :] - Z[None, :, :]) ** 2, axis=-1)
     if sigma is None:
         off = sq[~np.eye(len(Z), dtype=bool)]
-        sigma = float(np.sqrt(max(np.median(off), 1e-9) / 2.0))
+        sigma = float(np.sqrt(max(np.median(off), 1e-9) / 2.0)) * float(sigma_scale)
     return np.exp(-sq / (2.0 * sigma ** 2)) + ridge * np.eye(len(Z)), sigma
 
 

@@ -37,7 +37,8 @@ Standard library only — no Flask, no npm, no build step.
 | `claims.py` | A | claim-level evidence; **accessibility separated from credibility** |
 | `triage.py` | A | three-pass cascade, confidence bands, sublinear review budget |
 | `qualify.py` | B | proposal-and-confirm scoring, the qualified set, dual-review sampling |
-| `robust.py` | C | inclusion probabilities under perturbation, counterfactuals |
+| `robust.py` | C | decision stability — inclusion frequency under input noise, model fixed; counterfactuals |
+| `sensitivity.py` | C | specification sensitivity — selected under n of 12 named alternative models |
 | `compare.py` | C | four cohorts side by side, with selection ratio |
 | `select.py`, `geometry.py`, `metric.py` | C | the engine — unchanged except for lock/exclude |
 | `store.py` | — | append-only audit, rubric/model/geometry versions |
@@ -46,7 +47,7 @@ Standard library only — no Flask, no npm, no build step.
 ## Install
 
 ```bash
-python verify_install.py                       # files, deps, imports, 52 tests — run this first
+python verify_install.py                       # files, deps, imports, 154 tests — run this first
 pip install -e .                               # optional
 export GITHUB_TOKEN=ghp_...                    # optional; else GitHub is rate-limited
 export ANTHROPIC_API_KEY=sk-ant-...            # optional; else score by hand
@@ -131,10 +132,29 @@ exposure-select ablation out/review.csv --reviewers onur,cem,umut
 them as a ratio scale. Coding them `0,1,2,3,4` asserts that "defining" is exactly twice "a
 real part" — nothing in the anchors establishes that, and it applies equally to the
 intensity coordinate and to `q`'s geometric mean. `sensitivity` re-runs selection under five
-monotone codings and reports overlap and the stable core. **On the sample pool the worst
-case is 0.43 overlap with 13/25 stable — the assumption is not harmless.** If your number is
-low, use `measurement.calibrate_anchors` to estimate the spacing from reviewers' paired
+monotone codings and reports overlap and the stable core. Read `min_overlap`: it is the
+worst-case share of the cohort that survives a defensible change of coding. If it is low,
+use `measurement.calibrate_anchors` to estimate the spacing from reviewers' paired
 comparisons of the anchor labels rather than assuming it.
+
+> This section previously quoted "0.43 overlap with 13/25 stable" from a sample-pool run.
+> That number predates a fix in `coding_sensitivity`, which used to apply each coding to the
+> direction scores and then let `select_batch` apply its default `linear` coding on top —
+> the second pass clips to [0, 4], so `convex` (which reaches 10) and `wide_zero` (5) were
+> measured as milder codings than themselves. **The figure needs re-measuring on a real
+> pool; it has not been.** The same question is now also answered inside the reviewer
+> workspace, on the qualified set, by the Cohort tab's specification-sensitivity panel.
+
+The Cohort tab reports two things about the recommended batch, and they are not
+interchangeable:
+
+- **Decision stability** — how often each applicant is selected when the scores are noisy
+  and the model is held fixed. A frequency, with its Monte-Carlo standard error, conditional
+  on a noise model that is currently *asserted* rather than measured and is printed next to
+  the result.
+- **Specification sensitivity** — how many of 12 named alternative models select them.
+  A count, never a probability: there is no defensible prior over model families to average
+  with, so none is applied and the specifications are listed instead.
 
 **Reliability.** Krippendorff's α (ordinal), ICC(2,1) and ICC(2,k), rater leniency spread,
 and the halo diagnostic, per item. Nothing downstream means anything if two reviewers scoring

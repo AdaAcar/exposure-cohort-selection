@@ -88,7 +88,7 @@ def select_batch(X: np.ndarray, q: np.ndarray, k: int = 25, sigma: float | None 
                  soft_normalise: bool = True, group: np.ndarray | None = None,
                  quota: dict | None = None, A_sqrt: np.ndarray | None = None,
                  preselected: list[int] | None = None,
-                 excluded: list[int] | None = None):
+                 excluded: list[int] | None = None, sigma_scale: float = 1.0):
     """X: (n, d) direction scores. q: (n,) quality scalar, strictly positive.
 
     A_sqrt: optional square root of a VALIDATED productive-difference metric
@@ -99,22 +99,33 @@ def select_batch(X: np.ndarray, q: np.ndarray, k: int = 25, sigma: float | None 
     include_intensity: carry log-total capability as an extra coordinate.
     Closure makes (4,4,4,4) and (2,2,2,2) the same direction, which is right,
     but that difference is real and is not in q — see geometry.intensity.
+
+    sigma_scale: multiplies the median-heuristic bandwidth, ignored when an
+    explicit sigma is given. Both robustness analyses vary the kernel through
+    this rather than through an absolute sigma, so that the perturbation means
+    the same thing under embeddings whose coordinates live on different scales
+    — see geometry.median_bandwidth for what goes wrong otherwise.
     """
     q = np.maximum(np.asarray(q, dtype=float), 1e-3)
     emb = embed(np.asarray(X, dtype=float), alpha=shrinkage_alpha, W_metric=A_sqrt,
                 c=soft_norm_c, include_intensity=include_intensity,
                 coding=coding, soft_normalise=soft_normalise,
                 scheme=zero_scheme, zero_frac=zero_frac)
-    K, sigma_used = rbf_kernel(emb["coords"], sigma)
+    K, sigma_used = rbf_kernel(emb["coords"], sigma, sigma_scale=sigma_scale)
     L = (q[:, None] * q[None, :]) * K
     sel, trace = greedy_map(L, k, group, quota, preselected, excluded)
     logdet = float(np.linalg.slogdet(L[np.ix_(sel, sel)])[1]) if sel else 0.0
+    off = K[~np.eye(len(K), dtype=bool)]
     return sel, trace, {
         "sigma": sigma_used, "logdet": logdet, "n_pool": len(q),
         "shrinkage_alpha": emb["shrinkage_alpha"], "soft_norm_c": emb["soft_norm_c"],
         "soft_normalised": soft_normalise,
         "atypicality": emb["atypicality"], "intensity": emb["intensity"],
         "n_coords": int(emb["coords"].shape[1]),
+        # How much similarity structure the kernel actually carries. Near zero
+        # means K has collapsed to the identity and the DPP has degenerated to
+        # ranking by q — a failure that is invisible in logdet alone.
+        "mean_offdiag_kernel": float(off.mean()) if off.size else 0.0,
         "metric_applied": A_sqrt is not None and not np.allclose(A_sqrt, np.eye(len(A_sqrt))),
     }
 

@@ -29,9 +29,11 @@ from .qualify import (apply_proposals, disagreement_table, dual_review_sample,
                       qualified_set)
 from .research import research_applicant, research_summary
 from .research_model import make_model
-from .robust import classify, counterfactuals, robust_selection
+from .robust import (classify_specifications, classify_stability, counterfactuals,
+                     decision_stability)
 from .search import make_provider
 from .select import select_batch
+from .sensitivity import specification_sensitivity
 from .store import AuditEvent, Store
 from .tier0 import classify_modality, modality_balance_report, run_tier0
 from .triage import band_health, funnel_summary, review_budget, run_triage
@@ -223,7 +225,16 @@ class Pipeline:
         return X, q
 
     def stage_c(self, k=25, locked=None, excluded=None, human=None,
-                n_runs=None) -> dict:
+                n_draws=None) -> dict:
+        """The recommendation, then two separate analyses OF that recommendation.
+
+        Order matters for reading this: `select_batch` below, with every
+        argument at its default, IS the recommendation. Both analyses are
+        computed afterwards and neither feeds back into it — decision stability
+        reruns the same model on noisy inputs, specification sensitivity reruns
+        alternative models on the same inputs, and the deterministic cohort is
+        unaffected by either.
+        """
         t0 = time.time()
         pool = qualified_set(self.review_pool(), self.rubric)["qualified"]
         if len(pool) < 2:
@@ -235,19 +246,30 @@ class Pipeline:
         excl_i = [pos[x] for x in (excluded or []) if x in pos]
         k = min(k, len(pool))
 
-        rob = robust_selection(*self.vectors(pool), self.rubric, k=k,
-                               preselected=lock_i, excluded=excl_i, n_runs=n_runs)
         X, q = self.vectors(pool)
         sel, trace, meta = select_batch(X, q, k=k, preselected=lock_i, excluded=excl_i)
         for a in (pool[i] for i in sel):
             a.stage = "cohort"
 
-        boundary = rob["composition_sensitive"] + rob["near_misses"][:10]
-        cf = counterfactuals(X, q, self.rubric, sel, boundary[:20])
-        cohorts = build_standard_cohorts(X, q, self.rubric, k, rob,
-                                         human=[pos[h] for h in (human or []) if h in pos])
+        stability = decision_stability(X, q, self.rubric, k=k, preselected=lock_i,
+                                       excluded=excl_i, n_draws=n_draws,
+                                       reference_cohort=sel)
+        # Quality items go in so that a change of ordinal coding is applied to X
+        # and to q together. Still only the qualified set, and still only that
+        # set's own scores — q is derived from these, so nothing new about the
+        # pool reaches the optimiser (PROJECT.md §5.2, §5.3).
+        specs = specification_sensitivity(
+            X, q, self.rubric, k=k, preselected=lock_i, excluded=excl_i,
+            quality_items=[dict(a.quality) for a in pool], reference_cohort=sel)
+
+        cf = counterfactuals(X, q, self.rubric, sel,
+                             self._boundary_candidates(stability, sel))
+        cohorts = build_standard_cohorts(
+            X, q, self.rubric, k,
+            stability_consensus=stability["stability_consensus_cohort"],
+            human=[pos[h] for h in (human or []) if h in pos])
         cmp = compare_cohorts(X, q, self.rubric, cohorts,
-                              inclusion=rob["inclusion_probability"])
+                              inclusion_frequency=stability["inclusion_frequency"])
 
         for x in (locked or []):
             self.store.record(AuditEvent(x, "lock", reviewer_id="reviewer"))
@@ -260,9 +282,28 @@ class Pipeline:
         return {
             "ids": ids,
             "selected": [ids[i] for i in sel],
-            "groups": classify(rob, ids),
-            "inclusion_probability": {ids[i]: v
-                                      for i, v in rob["inclusion_probability"].items()},
+            "decision_stability": {
+                **{kk: vv for kk, vv in stability.items()
+                   if kk not in ("inclusion_frequency", "monte_carlo_se",
+                                 "stability_consensus_cohort", "reference_cohort",
+                                 "fixed_by_reviewer")},
+                "inclusion_frequency": {ids[i]: v for i, v
+                                        in stability["inclusion_frequency"].items()},
+                "monte_carlo_se": {ids[i]: v for i, v
+                                   in stability["monte_carlo_se"].items()},
+                "groups": classify_stability(stability, ids),
+            },
+            "specification_sensitivity": {
+                **{kk: vv for kk, vv in specs.items()
+                   if kk not in ("cohorts", "selected_in", "selected_under",
+                                 "specification_core", "specification_contested",
+                                 "never_selected", "entries", "exits",
+                                 "reference_cohort")},
+                "cohorts": {name: [ids[i] for i in s]
+                            for name, s in specs["cohorts"].items()},
+                "selected_in": {ids[i]: c for i, c in specs["selected_in"].items()},
+                "groups": classify_specifications(specs, ids),
+            },
             "counterfactuals": [{**c, "candidate_id": ids[c["candidate"]],
                                  "would_displace_id": ids[c["would_displace"]],
                                  "closest_substitute_ids":
@@ -272,10 +313,29 @@ class Pipeline:
                            **cmp},
             "trace": [{**t, "id": ids[t["index"]]} for t in trace],
             "atypicality": {ids[i]: round(float(v), 2) for i, v in enumerate(atyp)},
-            "meta": meta, "n_runs": rob["n_runs"], "stability": rob["stability"],
-            "seats_contested": rob["seats_contested"], "framing": rob["framing"],
+            "meta": meta,
+            "n_draws": stability["n_draws"],
+            "mean_pairwise_jaccard": stability["mean_pairwise_jaccard"],
+            "seats_contested": stability["seats_contested"],
             "locked": locked or [], "excluded": excluded or [],
         }
+
+    @staticmethod
+    def _boundary_candidates(stability: dict, selected: list[int],
+                             limit: int = 20) -> list[int]:
+        """Who the reviewer argues about: the applicants closest to getting in.
+
+        Ordered by inclusion frequency, descending. The previous rule took
+        `composition_sensitive + near_misses[:10]` and truncated at 20, but both
+        of those lists were sorted by POOL INDEX, so the reviewer was shown the
+        twenty lowest-indexed contested candidates — an arbitrary slice
+        presented as the boundary. Ties break on index only to keep the output
+        deterministic.
+        """
+        f = stability["inclusion_frequency"]
+        chosen = set(selected)
+        return sorted((i for i, v in f.items() if i not in chosen and v > 0),
+                      key=lambda i: (-f[i], i))[:limit]
 
     # -- reporting --------------------------------------------------------
     def dashboard(self) -> dict:

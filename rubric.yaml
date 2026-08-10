@@ -248,15 +248,32 @@ triage:
   pass3_exponent: 0.40
   pass3_min: 40
 
-# Stage C — robustness. The optimiser is rerun under perturbed assumptions and
-# reported as inclusion probabilities, never as one deterministic answer.
-robustness:
-  n_runs: 200
-  score_jitter: 0.5                 # reviewer disagreement, in rubric points
-  bandwidth_multipliers: [0.6, 0.8, 1.0, 1.25, 1.5]
-  codings: [linear, convex, concave, wide_zero]
-  robust_admit: 0.85
-  near_miss_floor: 0.10
+# Stage C — decision stability. "How stable is the recommended cohort under
+# plausible measurement and estimation noise, holding the model specification
+# fixed?" The model family is NOT varied here; that is the other analysis.
+#
+# THE NOISE MODEL BELOW IS ASSERTED, NOT MEASURED. direction_score_sd in
+# particular is doing most of the work in how diffuse the result looks, and
+# nobody has yet checked it against what reviewers actually disagree by. Until
+# that is done (see TODO.md, "Calibrate the decision-stability noise model"),
+# inclusion frequency is conditional on a guess, and is reported as such.
+decision_stability:
+  n_draws: 200
+  direction_score_sd: 0.5           # rubric points, per direction item, ASSERTED
+  direction_score_sd_provenance: asserted
+  quality_log_sd: 0.0625            # sd of log q — q is a geometric mean
+  bandwidth_log_sd: 0.10            # relative to each draw's OWN median heuristic
+  n_bootstrap: 200                  # resamples used for shrinkage-estimation noise
+  stable_admit: 0.85
+  contested_floor: 0.10
+
+# Stage C — specification sensitivity. "How sensitive is the recommendation to
+# alternative defensible modelling choices?" Deterministic and enumerated: the
+# specifications are named in sensitivity.SPECIFICATIONS, not sampled. Its
+# output is a COUNT out of a fixed denominator, never a probability.
+specification_sensitivity:
+  kernel_wide: 1.5                  # multiplies each spec's own natural bandwidth
+  kernel_narrow: 0.6
 
 # --------------------------------------------------------------------------
 # Phase 2A — bounded, claim-driven external evidence research. Read-only:

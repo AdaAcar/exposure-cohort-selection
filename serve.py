@@ -163,10 +163,13 @@ def api_compose(payload):
         STATE["locked"] = payload.get("locked", STATE["locked"])
         STATE["excluded"] = payload.get("excluded", STATE["excluded"])
         STATE["human_cohort"] = payload.get("human_cohort", STATE["human_cohort"])
+    # n_draws is the number of NOISE draws for decision stability. It has no
+    # effect on specification sensitivity, which is deterministic and runs a
+    # fixed number of named specifications, nor on the recommendation itself.
     res = p.stage_c(k=int(payload.get("k") or _rubric().policy.get("batch_size", 25)),
                     locked=STATE["locked"], excluded=STATE["excluded"],
                     human=STATE["human_cohort"] or None,
-                    n_runs=payload.get("n_runs"))
+                    n_draws=payload.get("n_draws"))
     STATE["stage_c"] = res
     res["dashboard"] = p.dashboard()
     return res

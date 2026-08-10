@@ -3,10 +3,15 @@
 The single easiest way to show why cohort-level optimisation is worth having is
 to put four cohorts side by side and let the numbers speak:
 
-    quality_only     top k by individual quality
-    composition      what the optimiser picks
-    human            whatever the reviewer has selected by hand
-    robust_consensus the k most frequently selected under perturbation
+    quality_only        top k by individual quality
+    composition         what the optimiser picks
+    human               whatever the reviewer has selected by hand
+    stability_consensus the k most frequently selected under input noise
+
+That last one used to be `robust_consensus`, and it used to average over model
+families as well as over noise — so it was the top k of a mixture of geometries,
+a cohort no single defensible specification would have chosen. It now varies
+only the inputs, under one fixed model, which is a cohort that means something.
 
 If the composition cohort is not visibly better on coverage and redundancy while
 staying close on mean quality, the optimiser is not earning its place — and the
@@ -22,7 +27,7 @@ from .measurement import jaccard
 from .select import faultline_strength, select_batch
 
 
-def metrics(X, q, S, rubric, inclusion: dict | None = None,
+def metrics(X, q, S, rubric, inclusion_frequency: dict | None = None,
             base_kwargs: dict | None = None) -> dict:
     X, q = np.asarray(X, float), np.asarray(q, float)
     S = sorted(set(int(i) for i in S))
@@ -56,15 +61,16 @@ def metrics(X, q, S, rubric, inclusion: dict | None = None,
         "mean_atypicality": round(float(atyp[S].mean()), 3),
         "faultline": faultline_strength(X, S)["fg"],
     }
-    if inclusion:
-        out["mean_inclusion_probability"] = round(
-            float(np.mean([inclusion.get(i, 0.0) for i in S])), 3)
+    if inclusion_frequency:
+        out["mean_inclusion_frequency"] = round(
+            float(np.mean([inclusion_frequency.get(i, 0.0) for i in S])), 3)
     return out
 
 
-def compare_cohorts(X, q, rubric, cohorts: dict, inclusion: dict | None = None,
+def compare_cohorts(X, q, rubric, cohorts: dict,
+                    inclusion_frequency: dict | None = None,
                     base_kwargs: dict | None = None) -> dict:
-    rows = {name: metrics(X, q, S, rubric, inclusion, base_kwargs)
+    rows = {name: metrics(X, q, S, rubric, inclusion_frequency, base_kwargs)
             for name, S in cohorts.items() if S}
     names = list(rows)
     overlap = {f"{a} vs {b}": round(jaccard(cohorts[a], cohorts[b]), 3)
@@ -105,21 +111,42 @@ def compare_cohorts(X, q, rubric, cohorts: dict, inclusion: dict | None = None,
                 "logdet": "batch volume — the objective itself",
                 "faultline": "share of variance on the strongest two-way split; "
                              "high means the batch may cleave into two cliques",
-                "mean_inclusion_probability": "how robust this cohort is to the "
-                                              "modelling assumptions",
+                # This value travels outside the decision_stability object, so the
+                # caveat has to travel with it. A consumer reading the comparison
+                # table alone can otherwise see a frequency with no indication that
+                # the noise model behind it was asserted rather than measured.
+                "mean_inclusion_frequency": "how often this cohort's members survive "
+                                            "input noise under the ONE fixed model "
+                                            "specification, using an ASSERTED, "
+                                            "uncalibrated noise model (direction "
+                                            "scores are perturbed by a declared "
+                                            "constant, not by measured reviewer "
+                                            "disagreement). Not an empirically "
+                                            "calibrated probability. Says nothing "
+                                            "about sensitivity to the model itself — "
+                                            "read specification sensitivity for that",
                 "selection_ratio": "seats divided by qualified pool. Composition can "
                                    "only differentiate when there is something to "
                                    "leave out; below ~0.4 is where it starts to matter."}}
 
 
-def build_standard_cohorts(X, q, rubric, k: int, robust: dict,
+def build_standard_cohorts(X, q, rubric, k: int,
+                           stability_consensus: list[int] | None = None,
                            human: list[int] | None = None,
                            base_kwargs: dict | None = None) -> dict:
+    """`stability_consensus` is decision_stability()["stability_consensus_cohort"].
+
+    It is passed as a plain list rather than the whole analysis dict, so that
+    this function cannot quietly start depending on anything else in there —
+    the previous signature took the entire robustness result and reached into
+    it, which is how `consensus_cohort` ended up load-bearing in three modules.
+    """
     q = np.asarray(q, float)
     sel, _, _ = select_batch(X, q, k=k, **(base_kwargs or {}))
     return {
         "quality_only": sorted(np.argsort(-q)[:k].tolist()),
         "composition": sorted(sel),
-        "robust_consensus": sorted(robust["consensus_cohort"]),
+        **({"stability_consensus": sorted(stability_consensus)}
+           if stability_consensus else {}),
         **({"human": sorted(set(human))} if human else {}),
     }

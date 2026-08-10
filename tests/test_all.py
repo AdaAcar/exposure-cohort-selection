@@ -3,12 +3,15 @@
 Run: python -m pytest tests/ -q      (or: python tests/test_all.py)
 """
 import io
+import json
+import random
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 if not (ROOT / "rubric.yaml").is_file() and (Path(__file__).parent / "rubric.yaml").is_file():
@@ -20,8 +23,9 @@ ensure_importable(ROOT)
 SAMPLE = resolve_asset("sample_applications.csv", ROOT)
 
 from exposure_select.geometry import (  # noqa: E402
-    directions_to_coords, embed, helmert_basis, ilr, intensity, rbf_kernel,
-    scale_invariance_distortion, shrink_covariance, soft_normalize, to_composition)
+    directions_to_coords, embed, helmert_basis, ilr, intensity, median_bandwidth,
+    rbf_kernel, scale_invariance_distortion, shrink_covariance, soft_normalize,
+    to_composition)
 from exposure_select.ablation import (  # noqa: E402
     analyse_blind_preferences, blind_comparison_sheet, soft_norm_ablation)
 from exposure_select.measurement import (  # noqa: E402
@@ -49,7 +53,10 @@ from exposure_select.research import (  # noqa: E402
 from exposure_select.research_model import (  # noqa: E402
     ClassificationRequest, ClassificationResult, DeterministicResearchModel,
     OllamaResearchModel, ResearchModel)
-from exposure_select.robust import counterfactuals, robust_selection  # noqa: E402
+from exposure_select.robust import (  # noqa: E402
+    FIXED_SPECIFICATION, counterfactuals, decision_stability)
+from exposure_select.sensitivity import (  # noqa: E402
+    REFERENCE_SPECIFICATION, SPECIFICATIONS, specification_sensitivity)
 from exposure_select.search import (  # noqa: E402
     MockSearchProvider, NullSearchProvider, SearchHit, SearchProvider,
     SearchResponse, normalise_query)
@@ -1717,61 +1724,619 @@ def _scored_pipeline(seed=5):
     return p, r
 
 
+def _stress_pool(n=200, seed=1):
+    """The synthetic skew fixture the robustness redesign was argued from.
+
+    Eight archetypes with two dominant ones, one-hot direction profiles plus
+    integer noise, quality uniform. Its defining property is that the marginal
+    seats are near-ties: the quality gap at seat 25 is ~0.016 on a spread of
+    ~2.17, which is why it is the right fixture for asking what an analysis
+    does when the pool genuinely cannot separate the boundary.
+    """
+    rng = np.random.default_rng(seed)
+    arch = rng.choice(8, size=n, p=[.30, .34, .07, .07, .06, .06, .05, .05])
+    X = np.clip(np.eye(8)[arch] * 4 + rng.integers(0, 3, (n, 8)), 0, 4).astype(float)
+    return X, rng.uniform(1.6, 3.8, n)
+
+
 def test_stage_c_runs_only_inside_the_qualified_set():
     p, r = _scored_pipeline()
-    res = p.stage_c(k=10, n_runs=20)
+    res = p.stage_c(k=10, n_draws=20)
     qual = {a.id for a in qualified_set(p.review_pool(), r)["qualified"]}
     assert set(res["selected"]) <= qual
     assert set(res["ids"]) == qual
 
 
-def test_inclusion_probabilities_are_probabilities():
+# --- the deterministic recommendation is frozen ------------------------------
+
+def test_deterministic_recommendation_matches_golden_values():
+    """THE migration test. The redesign changes what is reported ABOUT the
+    recommendation, never the recommendation. These numbers were captured from
+    the pre-split implementation and must not move."""
+    X, q = _stress_pool()
+    sel, trace, meta = select_batch(X, q, k=25)
+    assert sel == [101, 178, 193, 51, 127, 1, 107, 98, 112, 62, 162, 37, 169,
+                   176, 50, 137, 46, 10, 44, 188, 32, 54, 111, 140, 163]
+    assert [t["index"] for t in trace] == sel          # pick ORDER, not just membership
+    assert abs(meta["logdet"] - 46.392333890537614) < 1e-9
+    assert abs(meta["sigma"] - 0.6983218257374448) < 1e-12
+    assert abs(meta["shrinkage_alpha"] - 0.9857944781449415) < 1e-12
+    assert abs(meta["soft_norm_c"] - 7.845734387836579) < 1e-9
+
+
+def test_deterministic_recommendation_is_unchanged_by_either_analysis():
+    """Neither analysis may feed back into the answer, including through RNG
+    state or by mutating the inputs it was handed."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool()
+    before = select_batch(X, q, k=25)
+    X_copy, q_copy = X.copy(), q.copy()
+    decision_stability(X, q, r, k=25, n_draws=25)
+    specification_sensitivity(X, q, r, k=25)
+    after = select_batch(X, q, k=25)
+    assert before[0] == after[0]
+    assert before[2]["logdet"] == after[2]["logdet"]
+    assert np.array_equal(X, X_copy) and np.array_equal(q, q_copy)
+
+
+def test_quality_scalar_is_untouched_by_the_reference_coding():
+    """Plumbing quality items into Stage C must not perturb q. The linear
+    coding is the identity, and the reference specification short-circuits it
+    rather than relying on that — this pins both halves."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    rng = random.Random(3)
+    for _ in range(200):
+        s = {k: rng.choice([0, 1, 2, 3, 4, None]) for k in r.quality_keys}
+        recoded = {k: (float(apply_coding(np.array([[v]]), "linear")[0, 0])
+                       if v is not None else None) for k, v in s.items()}
+        assert r.quality_scalar(s) == r.quality_scalar(recoded)
+
+
+# --- decision stability ------------------------------------------------------
+
+def test_decision_stability_holds_the_model_family_fixed():
+    """The defect being fixed. Every draw must be the SAME model as the
+    recommendation — only the inputs and the estimated nuisance parameters
+    move. Recorded at the call boundary rather than asserted in prose."""
+    import exposure_select.robust as rb
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=80)
+    seen = []
+    real = rb.select_batch
+
+    def spy(*a, **kw):
+        seen.append(kw)
+        return real(*a, **kw)
+
+    rb.select_batch = spy
+    try:
+        decision_stability(X, q, r, k=15, n_draws=30)
+    finally:
+        rb.select_batch = real
+
+    # One call establishes the reference cohort; the rest are the draws.
+    draws = [kw for kw in seen if "sigma_scale" in kw]
+    assert len(draws) == 30 and len(seen) == 31
+    for kw in draws:
+        # Anything that would change the model family must be absent, i.e. left
+        # at select_batch's default, which IS the reference specification.
+        for forbidden in ("coding", "include_intensity", "soft_normalise",
+                          "zero_scheme", "zero_frac", "A_sqrt", "soft_norm_c"):
+            assert forbidden not in kw, f"{forbidden} varied inside decision stability"
+        assert "sigma" not in kw, "bandwidth must be relative (sigma_scale), not absolute"
+        assert kw["sigma_scale"] > 0
+    # The bandwidth actually moves, and only modestly.
+    scales = [kw["sigma_scale"] for kw in draws]
+    assert len(set(scales)) > 1 and 0.5 < min(scales) and max(scales) < 2.0
+    assert FIXED_SPECIFICATION["coding"] == "linear"
+    assert FIXED_SPECIFICATION["soft_normalise"] is True
+
+
+def test_inclusion_frequency_is_a_frequency_and_the_bands_partition_the_pool():
     p, _ = _scored_pipeline()
-    res = p.stage_c(k=12, n_runs=30)
-    v = list(res["inclusion_probability"].values())
+    res = p.stage_c(k=12, n_draws=30)
+    ds = res["decision_stability"]
+    v = list(ds["inclusion_frequency"].values())
     assert v and all(0.0 <= x <= 1.0 for x in v)
-    g = res["groups"]
-    ids = {r["id"] for r in g["robust_admits"]} | \
-          {r["id"] for r in g["composition_sensitive"]} | \
-          {r["id"] for r in g["near_misses"]}
-    assert ids <= set(res["ids"])
+
+    raw = decision_stability(*p.vectors(qualified_set(p.review_pool(), p.rubric)["qualified"]),
+                             p.rubric, k=12, n_draws=30)
+    bands = [raw["stable_admits"], raw["contested"], raw["rarely_selected"],
+             raw["never_selected"]]
+    flat = [i for b in bands for i in b]
+    assert sorted(flat) == list(range(len(raw["inclusion_frequency"])))
+    assert len(flat) == len(set(flat))          # exactly once, no overlaps
 
 
-def test_locks_and_exclusions_are_honoured_under_perturbation():
+def test_monte_carlo_se_shrinks_with_more_draws():
+    """A frequency without its resolution can be read as a precision it does
+    not have, especially against a 0.85 threshold."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=80)
+    few = decision_stability(X, q, r, k=15, n_draws=25)
+    many = decision_stability(X, q, r, k=15, n_draws=200)
+    assert max(few["monte_carlo_se"].values()) > max(many["monte_carlo_se"].values())
+    for res in (few, many):
+        for i, f in res["inclusion_frequency"].items():
+            expected = (f * (1 - f) / res["n_draws"]) ** 0.5
+            assert abs(res["monte_carlo_se"][i] - expected) < 1e-3
+
+
+def test_decision_stability_declares_its_noise_model_as_asserted():
+    """The result is conditional on a guess, and must say so wherever it is
+    shown. This is the guard against it being read as calibrated."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=60)
+    res = decision_stability(X, q, r, k=12, n_draws=20)
+    nm = res["noise_model"]
+    assert nm["direction_score_sd_provenance"] == "asserted"
+    assert "not empirically calibrated" in nm["caveat"]
+    assert nm["direction_score_sd"] == 0.5
+    assert nm["bandwidth_is_relative_to"].startswith("each draw's own")
+    assert nm["shrinkage_alpha"]["method"].startswith("bootstrap")
+    assert "probability of admission" in res["framing"]
+
+
+def test_no_stability_number_escapes_without_its_uncalibrated_provenance():
+    """Wherever an inclusion frequency is exposed, the fact that the noise model
+    behind it is ASSERTED must be reachable from the same object a consumer
+    reads. `mean_inclusion_frequency` is the case that matters: it travels into
+    the comparison table, entirely outside `decision_stability`, so a caller
+    reading only the comparison would otherwise see a bare frequency."""
     p, _ = _scored_pipeline()
-    base = p.stage_c(k=12, n_runs=20)
+    res = p.stage_c(k=12, n_draws=20)
+
+    def paths(o, at=""):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                yield from paths(v, f"{at}.{k}")
+        elif isinstance(o, list):
+            for v in o[:1]:
+                yield from paths(v, f"{at}[]")
+        else:
+            yield at
+
+    exposing = {"." .join(pp.split(".")[:2]) for pp in paths(res)
+                if "inclusion" in pp or "_freq" in pp}
+    assert exposing, "no inclusion frequency found at all — has the payload moved?"
+    for root in exposing:
+        sub = res[root.split(".")[1]]
+        blob = json.dumps(sub, default=str).lower()
+        assert "asserted" in blob or "uncalibrated" in blob, \
+            f"{root} exposes a frequency with no provenance reachable from it"
+        assert "not an empirically calibrated" in blob or \
+               "not empirically calibrated" in blob, \
+            f"{root} does not disclaim empirical calibration"
+
+    # And the disclaimer is not merely present somewhere — it is attached to the
+    # comparison metric itself, which is what a reader of that table sees.
+    note = res["comparison"]["metric_notes"]["mean_inclusion_frequency"]
+    assert "ASSERTED" in note and "not an empirically calibrated" in note.lower()
+
+
+def test_no_user_facing_text_calls_inclusion_frequency_a_calibrated_probability():
+    """The failure mode this whole redesign exists to prevent, checked against
+    every surface a reviewer actually reads.
+
+    Prose assembled at runtime is checked as ASSEMBLED, not as source: the
+    disclaimers are built from concatenated string literals, and scanning the
+    .py files would read a line break in the middle of "not an empirically
+    calibrated probability" as two unrelated fragments.
+    """
+    bad = re.compile(
+        r"calibrated probab|empirical(ly)? calibrat|probability of admission|"
+        r"admission probability|chance of (getting )?in|likelihood of (being )?select",
+        re.I)
+
+    def check(label, text):
+        for m in bad.finditer(text):
+            window = text[max(0, m.start() - 70):m.start()]
+            # The phrases are permitted only inside an explicit negation.
+            assert re.search(r"\b(not|never|is not)\b[^.]*$", window, re.I), \
+                f"{label}: {text[max(0, m.start() - 90):m.end() + 40]!r}"
+
+    # 1. Every string the API actually emits, assembled.
+    p, _ = _scored_pipeline()
+    res = p.stage_c(k=12, n_draws=20)
+
+    def strings(o, at=""):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                yield from strings(v, f"{at}.{k}")
+        elif isinstance(o, list):
+            for i, v in enumerate(o):
+                yield from strings(v, f"{at}[{i}]")
+        elif isinstance(o, str):
+            yield at, o
+
+    n_checked = 0
+    for at, s in strings(res):
+        check(f"payload{at}", s)
+        n_checked += 1
+    assert n_checked > 50, "payload prose was not actually walked"
+
+    # 2. Static surfaces, as written.
+    for f in (ROOT / "web" / "index.html", ROOT / "README.md",
+              ROOT / "QUICKSTART.md", ROOT / "rubric.yaml"):
+        check(f.name, f.read_text(encoding="utf-8"))
+
+    # The UI restates the caveat on the Advanced tab, which is a different
+    # screen from the Cohort tab where the noise-model box lives.
+    page = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    assert "freqcaveat" in page
+    assert "direction_score_sd_provenance" in page.split("#freqcaveat")[-1] or \
+           "direction_score_sd_provenance" in page
+    assert page.count("direction_score_sd_provenance") >= 2, \
+        "the provenance is shown on only one screen"
+
+
+def test_the_stable_admit_threshold_is_not_quietly_lowered():
+    """The diffuse result must not be 'fixed' by moving the goalposts. If this
+    ever needs to change it needs an argument, and this test is where the
+    argument has to be made."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    assert r.decision_stability["stable_admit"] == 0.85
+    X, q = _stress_pool(n=60)
+    res = decision_stability(X, q, r, k=12, n_draws=20)
+    assert res["stability_threshold_observed"]["threshold"] == 0.85
+    assert res["stability_threshold_observed"]["n_clearing"] == len(res["stable_admits"])
+
+
+def test_stability_concentrates_as_the_asserted_noise_falls():
+    """Pins the decomposition the redesign was argued from: the diffuse result
+    is driven by the ASSERTED noise magnitude, not by the model family mixing
+    that has now been removed. At zero score noise the cohort is nearly settled;
+    at the asserted 0.5 rubric points per item it is not. Whoever revisits the
+    calibration ticket should be able to read this off the test suite."""
+    import copy
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool()
+    counts = []
+    for sd in (0.0, 0.1, 0.5):
+        rr = copy.deepcopy(r)
+        rr.decision_stability["direction_score_sd"] = sd
+        rr.decision_stability["quality_log_sd"] = 0.0 if sd == 0.0 else 0.0625
+        res = decision_stability(X, q, rr, k=25, n_draws=150)
+        counts.append(len(res["stable_admits"]))
+    assert counts[0] >= 15, f"noiseless draws should nearly settle the cohort, got {counts[0]}"
+    assert counts == sorted(counts, reverse=True), counts
+    assert counts[-1] < counts[0]
+
+
+def test_tie_diagnostic_separates_a_tied_pool_from_a_separated_one():
+    """Whether a diffuse frequency is the model's fault or the pool's."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, _ = _stress_pool()
+    tied = decision_stability(X, np.full(200, 3.0), r, k=25,
+                              n_draws=20)["tie_diagnostic"]
+    spread = decision_stability(X, np.linspace(0.5, 4.0, 200), r, k=25,
+                                n_draws=20)["tie_diagnostic"]
+    assert tied["applicable"] and spread["applicable"]
+    assert tied["n_within_one_noise_sd_of_seat_k"] == 200
+    assert spread["n_within_one_noise_sd_of_seat_k"] < 30
+    assert tied["quality_gap_at_seat_k"] == 0.0
+
+    small = decision_stability(X[:10], np.full(10, 3.0), r, k=25, n_draws=5)
+    assert small["tie_diagnostic"]["applicable"] is False
+
+
+def test_locks_and_exclusions_are_honoured_under_noise():
+    p, _ = _scored_pipeline()
+    base = p.stage_c(k=12, n_draws=20)
     lock, excl = base["selected"][:3], [base["selected"][4]]
-    res = p.stage_c(k=12, n_runs=20, locked=lock, excluded=excl)
+    res = p.stage_c(k=12, n_draws=20, locked=lock, excluded=excl)
+    ds = res["decision_stability"]
     assert all(x in res["selected"] for x in lock)
     assert all(x not in res["selected"] for x in excl)
-    assert all(res["inclusion_probability"][x] == 1.0 for x in lock)
-    assert all(res["inclusion_probability"][x] == 0.0 for x in excl)
+    assert all(ds["inclusion_frequency"][x] == 1.0 for x in lock)
+    assert all(ds["inclusion_frequency"][x] == 0.0 for x in excl)
+    # A constraint is not a finding: it must be labelled as one in the UI rows.
+    assert set(ds["groups"]["fixed_by_reviewer"]["locked"]) == set(lock)
+    fixed = {r["id"]: r["fixed"] for r in ds["groups"]["stable_admits"]}
+    assert all(fixed.get(x) == "locked" for x in lock)
 
 
-def test_counterfactuals_name_a_displacement_and_a_consequence():
+# --- specification sensitivity ----------------------------------------------
+
+def test_reference_specification_reproduces_the_recommendation_exactly():
+    """If this fails, the specification registry has drifted from what
+    stage_c actually recommends and every entry/exit below is measured against
+    the wrong baseline."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool()
+    sel, _, _ = select_batch(X, q, k=25)
+    res = specification_sensitivity(X, q, r, k=25)
+    assert res["cohorts"]["reference"] == sorted(sel)
+    assert res["entries"]["reference"] == [] and res["exits"]["reference"] == []
+    assert res["overlap_with_reference"]["reference"] == 1.0
+    assert REFERENCE_SPECIFICATION["coding"] == "linear"
+
+
+def test_specification_sensitivity_exposes_no_probability_semantics():
+    """The hard rule. A count out of a named denominator, never a rate."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=90)
+    res = specification_sensitivity(X, q, r, k=15)
+    m = res["n_specifications"]
+    assert res["is_probability"] is False
+    assert m == len(SPECIFICATIONS) == 12
+    for i, c in res["selected_in"].items():
+        # An int, never a float — a float invites a renderer to scale it.
+        assert isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= m
+
+    def keys(o):
+        if isinstance(o, dict):
+            return set(o) | {k for v in o.values() for k in keys(v)}
+        if isinstance(o, list):
+            return {k for v in o for k in keys(v)}
+        return set()
+
+    named = {str(k).lower() for k in keys(res)} - {"is_probability"}
+    # Word-boundary matched, so `rationale` is not mistaken for a rate.
+    banned = re.compile(r"(^|_)(probability|frequency|percent|rate|pct|p_in)($|_)")
+    assert not [k for k in named if banned.search(k)], \
+        f"probability semantics leaked into: {sorted(k for k in named if banned.search(k))}"
+    # The one place the word may appear is the disclaimer that it is not one.
+    assert res["is_probability"] is False
+    assert "not a probability" in res["framing"]
+    # The denominator is always available next to the count.
+    assert len(res["specifications"]) == m
+    assert {s["name"] for s in res["specifications"]} == set(res["cohorts"])
+
+
+def test_each_specification_computes_its_own_bandwidth():
+    """THE bandwidth regression. The old code computed one sigma under the
+    reference embedding and imposed it on every variant. Soft normalisation
+    bounds the coordinates below 1 and the raw whitened geometry does not, so
+    the imposed sigma drove the kernel to the identity and the DPP silently
+    became a quality ranking. Pinned at the kernel, so it survives the deletion
+    of the path that had the bug."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool()
+
+    # What the old design did, reproduced directly: reference sigma on a
+    # non-reference geometry.
+    sigma_ref = median_bandwidth(embed(X)["coords"])
+    sigma_own = median_bandwidth(embed(X, soft_normalise=False)["coords"])
+    assert sigma_own > 3 * sigma_ref            # the scales are not comparable
+
+    top_q = set(np.argsort(-q)[:25].tolist())
+    bad_sel, _, bad_meta = select_batch(X, q, k=25, soft_normalise=False, sigma=sigma_ref)
+    assert bad_meta["mean_offdiag_kernel"] < 0.01    # kernel collapsed to identity
+    assert len(set(bad_sel) & top_q) >= 23           # ...and so did the objective
+
+    # What the new design does: every specification on its own scale.
+    res = specification_sensitivity(X, q, r, k=25)
+    assert not res["degenerate"], res["degenerate"]
+    for name, d in res["diagnostics"].items():
+        assert d["mean_offdiag_kernel"] > 0.01, name
+    own = res["diagnostics"]["soft_norm:off"]["sigma"]
+    assert own == round(sigma_own, 4)               # its own scale, not the reference's
+    assert own > 3 * res["diagnostics"]["reference"]["sigma"]
+    assert len(set(res["cohorts"]["soft_norm:off"]) & top_q) < 23
+
+
+def test_entries_and_exits_are_exact_against_the_reference():
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=120)
+    res = specification_sensitivity(X, q, r, k=20)
+    ref = set(res["reference_cohort"])
+    for name, cohort in res["cohorts"].items():
+        assert len(cohort) == 20
+        assert set(res["entries"][name]) == set(cohort) - ref
+        assert set(res["exits"][name]) == ref - set(cohort)
+        assert len(res["entries"][name]) == len(res["exits"][name])
+
+
+def test_specification_core_and_counts_agree_with_the_cohorts():
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=120)
+    res = specification_sensitivity(X, q, r, k=20)
+    m = res["n_specifications"]
+    for i, c in res["selected_in"].items():
+        assert c == sum(1 for s in res["cohorts"].values() if i in s)
+        assert len(res["selected_under"].get(i, [])) == c
+    assert all(res["selected_in"][i] == m for i in res["specification_core"])
+    assert all(0 < res["selected_in"][i] < m for i in res["specification_contested"])
+    assert all(res["selected_in"][i] == 0 for i in res["never_selected"])
+
+
+def test_specification_sensitivity_recodes_quality_with_the_directions():
+    """A coding change that recodes X but leaves q on the reference coding is
+    half a specification. The geometric mean assumes the same cardinality the
+    log-ratios do, so leaving it fixed understates the coding axis."""
+    r = load_rubric(ROOT / "rubric.yaml")
     p, _ = _scored_pipeline()
-    res = p.stage_c(k=12, n_runs=20)
+    pool = qualified_set(p.review_pool(), r)["qualified"]
+    X, q = p.vectors(pool)
+    items = [dict(a.quality) for a in pool]
+    k = min(12, len(pool))
+
+    with_q = specification_sensitivity(X, q, r, k=k, quality_items=items)
+    without = specification_sensitivity(X, q, r, k=k)
+    assert with_q["quality_recoded"] is True
+    assert without["quality_recoded"] is False
+    assert "UNDERSTATES" in without["quality_recoding_note"]
+    # Reference is unaffected either way — linear is the identity on q.
+    assert with_q["cohorts"]["reference"] == without["cohorts"]["reference"]
+    # ...and a non-reference coding genuinely differs once q moves with it.
+    assert any(with_q["cohorts"][n] != without["cohorts"][n]
+               for n in ("coding:convex", "coding:concave", "coding:threshold"))
+
+
+def test_coding_axis_agrees_with_measurement_coding_sensitivity():
+    """Two modules must not answer the same question differently."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    p, _ = _scored_pipeline()
+    pool = qualified_set(p.review_pool(), r)["qualified"]
+    X, q = p.vectors(pool)
+    items = [dict(a.quality) for a in pool]
+    k = min(12, len(pool))
+
+    spec = specification_sensitivity(X, q, r, k=k, quality_items=items)
+    ref = coding_sensitivity(X, items, r, k=k)
+    for coding in ("convex", "concave", "wide_zero", "threshold"):
+        assert spec["cohorts"][f"coding:{coding}"] == sorted(ref["selected_by_coding"][coding])
+    assert spec["cohorts"]["reference"] == sorted(ref["selected_by_coding"]["linear"])
+
+
+def test_axis_influence_is_ranked_by_how_far_it_moves_the_cohort():
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool()
+    res = specification_sensitivity(X, q, r, k=25)
+    axes = res["axis_influence"]
+    assert [a["min_overlap_with_reference"] for a in axes] == \
+           sorted(a["min_overlap_with_reference"] for a in axes)
+    assert "reference" not in {a["axis"] for a in axes}
+    assert {a["axis"] for a in axes} == {"coding", "intensity", "soft_norm",
+                                         "kernel", "shrinkage", "combined"}
+
+
+def test_specifications_honour_locks_and_exclusions():
+    """A reviewer's decision is not a modelling choice."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=100)
+    lock, excl = [7, 8, 9], [11, 12]
+    res = specification_sensitivity(X, q, r, k=20, preselected=lock, excluded=excl)
+    for name, cohort in res["cohorts"].items():
+        assert set(lock) <= set(cohort), name
+        assert not (set(excl) & set(cohort)), name
+
+
+# --- wiring ------------------------------------------------------------------
+
+def test_counterfactual_candidates_are_the_most_contested_not_the_lowest_index():
+    """The old rule concatenated two index-sorted lists and truncated at 20, so
+    the reviewer argued about the twenty lowest-indexed contested candidates."""
+    p, _ = _scored_pipeline()
+    res = p.stage_c(k=12, n_draws=40)
+    f = res["decision_stability"]["inclusion_frequency"]
+    got = [c["candidate_id"] for c in res["counterfactuals"]]
+    assert got, "no boundary candidates produced"
+    assert not (set(got) & set(res["selected"]))
+    expected = sorted((i for i in res["ids"]
+                       if i not in set(res["selected"]) and f[i] > 0),
+                      key=lambda i: (-f[i], res["ids"].index(i)))[:20]
+    assert sorted(got) == sorted(expected)
+    # And the mechanism itself is preserved.
     for c in res["counterfactuals"][:5]:
         assert c["would_displace_id"] in res["selected"]
-        assert c["candidate_id"] not in res["selected"]
         assert c["explanation"] and "delta_logdet" in c
+
+
+def test_stage_c_payload_carries_both_analyses_and_no_misleading_aliases():
+    p, _ = _scored_pipeline()
+    res = p.stage_c(k=12, n_draws=20)
+    assert res["decision_stability"]["analysis"] == "decision_stability"
+    assert res["specification_sensitivity"]["analysis"] == "specification_sensitivity"
+    # The retired names carried bad semantics and are not kept as aliases.
+    for gone in ("inclusion_probability", "robust_admits", "composition_sensitive",
+                 "consensus_cohort", "stability", "bandwidth_only_candidates",
+                 "near_misses", "framing", "groups", "n_runs"):
+        assert gone not in res, f"{gone} survived the migration at the top level"
+    json.dumps(res, default=str)          # the server serialises this verbatim
 
 
 def test_comparison_reports_selection_ratio_with_its_verdict():
     """Blaming the optimiser for a property of how selective the round is
     would be a wrong conclusion drawn from a correct number."""
     r = load_rubric(ROOT / "rubric.yaml")
-    rng = np.random.default_rng(1)
-    n = 200
-    arch = rng.choice(8, size=n, p=[.30, .34, .07, .07, .06, .06, .05, .05])
-    X = np.clip(np.eye(8)[arch] * 4 + rng.integers(0, 3, (n, 8)), 0, 4).astype(float)
-    q = rng.uniform(1.6, 3.8, n)
-    rob = robust_selection(X, q, r, k=25, n_runs=20)
-    cmp = compare_cohorts(X, q, r, build_standard_cohorts(X, q, r, 25, rob))
+    X, q = _stress_pool()
+    ds = decision_stability(X, q, r, k=25, n_draws=20)
+    cohorts = build_standard_cohorts(
+        X, q, r, 25, stability_consensus=ds["stability_consensus_cohort"])
+    cmp = compare_cohorts(X, q, r, cohorts,
+                          inclusion_frequency=ds["inclusion_frequency"])
     assert cmp["selection_ratio"] < 0.2
     assert (cmp["cohorts"]["composition"]["directions_covered_at_3"]
             >= cmp["cohorts"]["quality_only"]["directions_covered_at_3"])
     assert "selection ratio" in cmp["verdict"]
+    assert "stability_consensus" in cmp["cohorts"]
+    assert "robust_consensus" not in cmp["cohorts"]
+    assert "mean_inclusion_frequency" in cmp["cohorts"]["composition"]
+    assert "mean_inclusion_probability" not in cmp["cohorts"]["composition"]
+
+
+def test_legacy_robustness_config_migrates_end_to_end_and_warns():
+    """The whole migration path, driven by a genuine old-format rubric.
+
+    One release of grace, so an operator who edited `robust_admit` does not lose
+    it in silence. But the numbers the old block produced are not comparable
+    with the new ones, and the keys that no longer mean anything are named in
+    the warning rather than dropped quietly.
+    """
+    import tempfile
+    import warnings as _w
+
+    data = yaml.safe_load((ROOT / "rubric.yaml").read_text(encoding="utf-8"))
+    data.pop("decision_stability")
+    data.pop("specification_sensitivity")
+    data["robustness"] = {                    # verbatim pre-split shape
+        "n_runs": 50,
+        "score_jitter": 0.3,
+        "bandwidth_multipliers": [0.6, 0.8, 1.0, 1.25, 1.5],
+        "codings": ["linear", "convex", "concave", "wide_zero"],
+        "robust_admit": 0.9,
+        "near_miss_floor": 0.05,
+    }
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "legacy.yaml"
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+        with _w.catch_warnings(record=True) as caught:
+            _w.simplefilter("always")
+            r = load_rubric(path)
+
+        # 1. It warns, as a DeprecationWarning, naming both what carried over
+        #    and what the specification registry now owns instead.
+        dep = [c for c in caught if issubclass(c.category, DeprecationWarning)]
+        assert len(dep) == 1
+        msg = str(dep[0].message)
+        assert "robustness" in msg and "decision_stability" in msg
+        for dropped in ("bandwidth_multipliers", "codings"):
+            assert dropped in msg, f"{dropped} was dropped without saying so"
+        assert "removed in the next release" in msg
+
+        # 2. Every key that still means something carried over, renamed.
+        assert r.decision_stability == {"n_draws": 50, "direction_score_sd": 0.3,
+                                        "stable_admit": 0.9, "contested_floor": 0.05}
+        assert r.specification_sensitivity == {}      # registry supplies defaults
+        assert r.robustness["n_runs"] == 50           # legacy block still readable
+
+        # 3. A new-format block wins outright, and does not warn.
+        data["decision_stability"] = {"n_draws": 33, "stable_admit": 0.7}
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        with _w.catch_warnings(record=True) as caught2:
+            _w.simplefilter("always")
+            r2 = load_rubric(path)
+        assert not [c for c in caught2 if issubclass(c.category, DeprecationWarning)]
+        assert r2.decision_stability["n_draws"] == 33
+
+    # 4. The migrated values actually drive the analysis — the point of the
+    #    exercise. An operator's edited threshold has to reach the output, not
+    #    just the dataclass.
+    X, q = _stress_pool(n=80)
+    res = decision_stability(X, q, r, k=15)
+    assert res["n_draws"] == 50                                   # <- n_runs
+    assert res["noise_model"]["direction_score_sd"] == 0.3        # <- score_jitter
+    assert res["stability_threshold_observed"]["threshold"] == 0.9  # <- robust_admit
+    f = res["inclusion_frequency"]
+    assert all(f[i] >= 0.9 for i in res["stable_admits"])
+    assert all(0.05 <= f[i] < 0.9 for i in res["contested"])      # <- near_miss_floor
+    assert all(0 < f[i] < 0.05 for i in res["rarely_selected"])
+    assert res["stability_threshold_observed"]["n_clearing"] == len(res["stable_admits"])
+
+    # 5. A migrated rubric is still an asserted noise model, and still says so.
+    assert res["noise_model"]["direction_score_sd_provenance"] == "asserted"
+    assert "not empirically calibrated" in res["noise_model"]["caveat"]
+
+    # 6. Specification sensitivity works off a migrated rubric too, using the
+    #    registry defaults the old block never had.
+    spec = specification_sensitivity(X, q, r, k=15)
+    assert spec["n_specifications"] == 12
+    assert spec["diagnostics"]["kernel:wide"]["sigma"] > \
+           spec["diagnostics"]["reference"]["sigma"] > \
+           spec["diagnostics"]["kernel:narrow"]["sigma"]
 
 
 # --- audit, versioning, interactions ----------------------------------------
@@ -1804,10 +2369,14 @@ def test_interactions_are_recorded_but_never_used_in_selection():
             pass
         else:
             raise AssertionError("accepted an unknown outcome field")
-    import exposure_select.select as sel
+    # Every module on the Stage-C selection path, including any new analysis
+    # module. Adding one here is part of adding one at all — the invariant is
+    # enumerated by name and silently stops covering what it does not list.
     import exposure_select.robust as rb
-    for mod in (sel, rb):
-        assert "interactions" not in open(mod.__file__).read()
+    import exposure_select.select as sel
+    import exposure_select.sensitivity as sn
+    for mod in (sel, rb, sn):
+        assert "interactions" not in open(mod.__file__).read(), mod.__name__
 
 
 def test_queues_partition_work_without_browsing_the_pool():
@@ -1940,6 +2509,20 @@ def test_web_server_imports_and_routes_are_wired():
         assert route in mod.ROUTES and callable(mod.ROUTES[route])
     assert (ROOT / "web" / "index.html").is_file()
     assert "document_types" in mod.api_config({})
+
+    # The two analyses must stay distinguishable in the interface, not only in
+    # the payload. A count out of the named specifications must never be
+    # rendered as a percentage or a progress bar, which is exactly what the
+    # retired single number was rendered as.
+    page = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    assert "n_draws" in page and "n_runs" not in page
+    assert "decision_stability" in page and "specification_sensitivity" in page
+    assert "inclusion_probability" not in page
+    assert "selected_in" in page and "r.selected_in*100" not in page
+    assert 'r.selected_in}</b> of ${r.of}' in page
+    for retired in ("robust_admits", "composition_sensitive", "near_misses",
+                    "bandwidth_only", "mean_inclusion_probability"):
+        assert retired not in page, f"{retired} still rendered by the UI"
 
     # The mapping-preview endpoint end to end: CSV text in, suggestions out,
     # nothing ingested (no Pipeline involved at all).

@@ -79,21 +79,38 @@ exactly where it matters. The reviewer confirms or corrects. The output is the
 Nothing about the rest of the pool enters this decision. Dual-review sampling is
 stratified, and per-item model-vs-human disagreement is reported.
 
-**Stage C — cohort composition and robustness.** [current]
-`select.py` / `geometry.py` build the DPP objective; `robust.py` reruns selection
-under perturbed assumptions and reports inclusion probabilities, robust admits,
-composition-sensitive candidates, near misses and counterfactual swaps;
-`compare.py` puts quality-only / composition / robust-consensus / hand-picked
-cohorts side by side with a selection ratio.
+**Stage C — cohort composition, and two separate analyses of it.** [current]
+`select.py` / `geometry.py` build the DPP objective and produce the
+recommendation. Two analyses then report on that recommendation without
+changing it:
+
+- `robust.py` — **decision stability.** Reruns selection under noisy inputs with
+  the model family held fixed, and reports an inclusion *frequency* per
+  applicant, its Monte-Carlo standard error, stable admits, contested
+  candidates, a tie diagnostic and counterfactual swaps.
+- `sensitivity.py` — **specification sensitivity.** Reruns selection under a
+  fixed registry of named, defensible alternative models with the inputs held
+  fixed, and reports a *count* — "selected under 8 of 12 specifications" — plus
+  which specifications caused each entry and exit.
+
+These answer different questions and are never combined into one number. The
+first is a frequency conditional on a declared noise model; the second is not a
+probability at all, because there is no defensible prior over model families to
+average with. `compare.py` puts quality-only / composition / stability-consensus
+/ hand-picked cohorts side by side with a selection ratio.
 
 **Data flow.** Stage A writes onto the `Applicant` objects (`signals`,
 `artifacts`, `claims`, `triage_state`) and `research_pack`. Stage B writes
 `directions` and `quality` and flips `score_source` to `human`. Stage C reads
 **only** the qualified subset, as `X` (n × 8 direction scores) and `q` (quality
-scalar). Every score change is appended to a JSONL audit log with rubric, model
-and geometry versions (`store.py`). In the CLI, stage boundaries are files on
-disk (`review.csv`, `selection.json`, `report.html`), so a run can be stopped,
-edited by hand and resumed.
+scalar) — plus, for specification sensitivity alone, the five raw quality items
+`q` is computed from. Those items carry no new information about the pool; they
+are needed because a change of ordinal coding has to be applied to `X` and to
+`q` together, and recoding only `X` understates how much the coding matters.
+Every score change is appended to a JSONL audit log with rubric, model and
+geometry versions (`store.py`). In the CLI, stage boundaries are files on disk
+(`review.csv`, `selection.json`, `report.html`), so a run can be stopped, edited
+by hand and resumed.
 
 **Two entry points exist today.** [current]
 `serve.py` + `pipeline.py` (the web reviewer workspace) implement Stage A/B/C as
@@ -123,9 +140,13 @@ is `rubric.passes_gates`, which duplicates the gate logic in
 7. **Evidence provenance stays traceable.** Every claim carries its context,
    status and source; every score carries a citation; every change is appended to
    an audit log with version stamps.
-8. **Uncertainty is surfaced, not hidden.** Inclusion probabilities instead of a
-   rank; accessibility separated from credibility; sensitivity, reliability and
-   ablation commands that can return an unflattering answer.
+8. **Uncertainty is surfaced, not hidden — and kinds of uncertainty are kept
+   apart.** Inclusion frequencies instead of a rank; input noise reported
+   separately from modelling choice, because one is a reason to look harder at
+   an applicant and the other is a reason to look harder at the model;
+   accessibility separated from credibility; sensitivity, reliability and
+   ablation commands that can return an unflattering answer. Where a number is
+   conditional on an assumption, the assumption is reported next to it.
 
 ---
 
@@ -168,12 +189,26 @@ derivations and the reasons each step exists.
   greedily by incremental Cholesky, with optional partition-matroid quotas, locks
   and exclusions. The greedy gain decomposes additively into a quality term and a
   residual/novelty term, so every pick carries an explicit reason.
-- **Robustness perturbations.** Selection is rerun many times with reviewer scores
-  jittered within observed disagreement, anchor coding varied, kernel bandwidth
-  scaled, shrinkage intensity varied, and the intensity coordinate and soft
-  normalisation switched on and off. Output is `P(i ∈ S)` plus stability, seats
-  contested, and a consensus cohort. Locks and exclusions are honoured in every
-  run — reviewer decisions are not something to be uncertain about.
+- **Decision stability.** Selection is rerun many times with the *inputs*
+  perturbed and the model held fixed: direction scores jittered, `q` jittered on
+  the log scale, the shrinkage intensity drawn from its bootstrap distribution,
+  and the kernel bandwidth scaled modestly *relative to each draw's own median
+  heuristic*. Output is an inclusion frequency with its Monte-Carlo standard
+  error, plus stable admits, seats contested, a symmetric mean pairwise overlap
+  and a stability-consensus cohort. The declared noise model is reported
+  alongside, because the frequency is conditional on it and it is currently
+  asserted rather than measured.
+- **Specification sensitivity.** Selection is rerun once under each of twelve
+  named alternative models — ordinal coding, intensity coordinate, soft
+  normalisation, wider and narrower kernels, shrinkage alternatives — with the
+  inputs held fixed. Output is a count out of twelve, never a probability, plus
+  the entries and exits each specification causes. Every specification computes
+  its own median-heuristic bandwidth: that quantity is a property of the
+  coordinates, and imposing one embedding's bandwidth on another drives the
+  kernel to the identity and silently degenerates the DPP into ranking by `q`.
+- Locks and exclusions are honoured in every draw and every specification —
+  reviewer decisions are not something to be uncertain about, and are reported
+  as constraints rather than as findings.
 - **Counterfactual cohort analysis.** For each boundary candidate: who they would
   displace, the change in batch volume, coverage gained and lost, closest
   substitutes, and change in faultline strength (the share of variance on the
@@ -320,10 +355,16 @@ been measured on real data yet.
 - **Minutes per reviewed applicant** — target on the order of 2–3 minutes against
   a ~15-minute manual baseline. Currently an estimate, not a measurement.
 - **Total reviewer hours saved** per round, the product of the two above.
-- **Robustness of final cohort composition** — inclusion-probability stability,
-  cohort overlap under anchor recoding (`sensitivity`), inter-rater agreement
-  (`reliability`), and whether the composition cohort beats quality-only on
-  coverage and redundancy at the round's selection ratio (`compare`).
+- **Robustness of final cohort composition** — two numbers, not one:
+  inclusion-frequency stability under the declared input-noise model, and the
+  count of named specifications each seat survives. Plus cohort overlap under
+  anchor recoding (`sensitivity`), inter-rater agreement (`reliability`), and
+  whether the composition cohort beats quality-only on coverage and redundancy
+  at the round's selection ratio (`compare`). Note that inclusion frequency is
+  only as meaningful as `decision_stability.direction_score_sd`, which is
+  asserted until it is calibrated against measured reviewer disagreement — on
+  the synthetic stress pool it is what decides whether 17 of 25 seats clear the
+  0.85 threshold or none of them do.
 
 Supporting checks that gate trust in the above: Krippendorff's α per item (below
 ~0.667 the item is not measuring anything), halo PC1 variance share (above ~0.60
@@ -344,8 +385,8 @@ gate must not favour applicants whose work happens to live on a code host).
 - **DECISIONS.md** — record of important architectural and product decisions and
   what they replaced. *Does not exist yet.* The reasoning it should hold is
   currently distributed across module docstrings and `rubric.yaml` comments.
-- **TODO.md** — current work in flight. *Does not exist yet.* Open items are listed
-  under "Still open" in README.md and in §6 above.
+- **TODO.md** — current work in flight. Open items are also listed under "Still
+  open" in README.md and in §6 above.
 - **README.md** — the user-facing setup and usage document: install, run, the
   interface, validation commands. It stays user-facing; product intent belongs
   here, not there.
@@ -361,8 +402,14 @@ gate must not favour applicants whose work happens to live on a code host).
   `shipping_velocity`, `reciprocity`. `evidence_verifiability` no longer exists —
   a test asserts its absence — but stale references remain in `tier0.py`'s
   docstring and in a dead branch of `rubric_score.py`.
-- README.md's install section says "52 tests"; the suite is **85** tests
-  (QUICKSTART.md is correct, and `python verify_install.py` reports 85/85 passing).
+- README.md's install section says "52 tests"; the suite is **154** tests
+  (`python tests/test_all.py` reports 154/154 passing).
+- README.md's `sensitivity` section quotes "0.43 overlap with 13/25 stable" from
+  a run that predates a bug fix in `measurement.coding_sensitivity`: it used to
+  pre-code `X` and then let `select_batch` apply its default `linear` coding on
+  top, and the second pass clipped to [0, 4] — so `convex` (which reaches 10)
+  and `wide_zero` (5) were being measured as something milder than themselves.
+  The number needs re-measuring on a real pool; it has not been.
 - The repository root contains `exposure-batch-review-copilot/`, a byte-identical
   packaged snapshot of the source tree, plus a `.zip`. **`src/`, `serve.py` and `rubric.yaml` at the
   repository root are the live copy**; the nested directory is `pack.sh` output and
