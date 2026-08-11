@@ -31,6 +31,10 @@ class Versions:
     evidence_version: str = "v1-multi-source"
     geometry_version: str = "v4"
     triage_version: str = "v1"
+    # "none" until Pipeline.calibrate() succeeds; then a timestamp, so a
+    # cohort computed under one calibration is distinguishable in the audit
+    # log from one computed under an earlier or later one, or under none.
+    calibration_version: str = "none"
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -112,12 +112,19 @@ def coding_sensitivity(X: np.ndarray, quality_scores: list[dict], rubric,
     codings = codings or list(CODINGS)
     runs = {}
     for name in codings:
-        Xc = apply_coding(X, name)
+        # The coding goes INTO select_batch rather than being applied to X
+        # first. Pre-coding and then letting select_batch apply its default
+        # `linear` on top runs the scores through apply_coding twice, and the
+        # second pass clips to [0, 4] — which silently truncated every coding
+        # whose values exceed 4 (`convex` tops out at 10, `wide_zero` at 5), so
+        # the two most aggressive codings were being measured as something
+        # milder than themselves. The quality items still need coding here,
+        # because select_batch never sees them.
         qc = np.array([rubric.quality_scalar(
             {kk: float(apply_coding(np.array([[vv]]), name)[0, 0])
              if vv is not None else None for kk, vv in qs.items()})
             for qs in quality_scores])
-        sel, _, meta = select_batch(Xc, qc, k=k, **select_kw)
+        sel, _, meta = select_batch(X, qc, k=k, coding=name, **select_kw)
         runs[name] = {"selected": sel, "mean_q": float(np.mean(qc[sel])),
                       "logdet": meta["logdet"]}
 
