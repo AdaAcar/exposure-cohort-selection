@@ -95,32 +95,44 @@ def _bootstrap_shrinkage_alpha(Z: np.ndarray, n_boot: int, rng) -> np.ndarray:
                      for _ in range(n_boot)], dtype=float)
 
 
-def _tie_diagnostic(q: np.ndarray, k: int, quality_log_sd: float) -> dict:
+def _tie_diagnostic(q: np.ndarray, k: int, quality_log_sd,
+                    provenance: str = "asserted") -> dict:
     """Is a diffuse result the model's fault, or the pool's?
 
     If the applicants either side of the last seat are separated by less than
-    the declared measurement noise, no analysis can settle that seat, and the
-    honest reading of a low inclusion frequency is "these people are tied", not
+    the measurement noise, no analysis can settle that seat, and the honest
+    reading of a low inclusion frequency is "these people are tied", not
     "the model is unsure". Reported on q alone, which is only part of the
     objective — the novelty term also moves seats — so it is a lower bound on
     how tied the boundary is, not the whole decision margin.
+
+    `quality_log_sd` may be a scalar (asserted, uniform across applicants) or
+    a per-applicant array (calibrated, via `_quality_log_sd_vector`) — either
+    way, the value AT the boundary applicant is what is used, so a calibrated
+    pool where some applicants carry more rubric uncertainty than others is
+    read at the number that actually applies to seat k, not a pool average.
     """
     n = len(q)
     if n <= k or k < 1:
         return {"applicable": False,
                 "note": f"pool of {n} for {k} seats — no boundary to be tied at"}
-    order = np.sort(q)[::-1]
-    boundary = float(order[k - 1])
+    order = np.argsort(q)[::-1]
+    boundary_idx = int(order[k - 1])
+    boundary = float(q[boundary_idx])
+    sd_arr = np.broadcast_to(np.asarray(quality_log_sd, float), q.shape)
+    sd_at_boundary = float(sd_arr[boundary_idx])
     # First-order sd of a lognormal perturbation of q at the boundary value.
-    noise_sd = boundary * float(quality_log_sd)
+    noise_sd = boundary * sd_at_boundary
     within = int(np.sum(np.abs(q - boundary) <= noise_sd))
+    word = "measured" if provenance == "reviewer_disagreement" else "declared"
     return {
         "applicable": True,
         "quality_at_seat_k": round(boundary, 4),
-        "quality_gap_at_seat_k": round(float(order[k - 1] - order[k]), 4),
+        "quality_gap_at_seat_k": round(float(q[order[k - 1]] - q[order[k]]), 4),
+        "quality_log_sd_at_seat_k": round(sd_at_boundary, 4),
         "declared_quality_noise_sd_at_seat_k": round(noise_sd, 4),
         "n_within_one_noise_sd_of_seat_k": within,
-        "note": ("Applicants whose quality sits within one declared noise sd of the "
+        "note": (f"Applicants whose quality sits within one {word} noise sd of the "
                  "last seat. When this is large the marginal seats are ties in the "
                  "pool itself, and a diffuse inclusion frequency is reporting that "
                  "fact rather than a defect in the model. Computed on q alone; the "
@@ -128,9 +140,43 @@ def _tie_diagnostic(q: np.ndarray, k: int, quality_log_sd: float) -> dict:
     }
 
 
+def _quality_log_sd_vector(quality_items: list[dict], rubric,
+                           per_item_sd: dict) -> np.ndarray:
+    """Per-applicant sd of log q, propagated from per-quality-item rater
+    disagreement through Rubric.quality_scalar's weighted geometric mean by
+    the delta method:
+
+        log q_i = log(MAX_SCORE) + sum_k (w_k/W) * [log(v_ik+eps) - log(MAX_SCORE+eps)]
+        d(log q_i)/d(v_ik) = (w_k/W) / (v_ik + eps)
+        Var(log q_i) ~= sum_k [ d(log q_i)/d(v_ik) ]^2 * sigma_k^2
+
+    Uses the SAME weights and eps as Rubric.quality_scalar — this measures
+    uncertainty propagation through the existing aggregation, it does not
+    define a new one. `quality_items` is the list of raw per-applicant
+    quality-item score dicts (`a.quality`), in the same order as `q`; scores
+    themselves are only read here, never written. MAX_SCORE cancels out of
+    the derivative, so it does not appear below.
+    """
+    w = rubric.policy["quality_weights"]
+    W = sum(w.values()) or 1.0
+    eps = 0.25
+    out = np.zeros(len(quality_items))
+    for i, scores in enumerate(quality_items):
+        var = 0.0
+        for k, wk in w.items():
+            v = float(scores.get(k, 0) or 0)
+            sk = per_item_sd.get(k)
+            if sk is None:
+                continue
+            var += ((wk / W) / (v + eps)) ** 2 * float(sk) ** 2
+        out[i] = np.sqrt(var)
+    return out
+
+
 def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
                        preselected=None, excluded=None, seed: int = 0,
-                       reference_cohort: list[int] | None = None) -> dict:
+                       reference_cohort: list[int] | None = None,
+                       quality_items: list[dict] | None = None) -> dict:
     """Rerun selection under input noise with the model family held fixed.
 
     Perturbed: direction scores, the quality scalar, the shrinkage intensity
@@ -149,12 +195,30 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
     not something to be uncertain about — which makes their frequency 1.0 or 0.0
     by construction rather than by estimation. They are listed separately under
     `fixed_by_reviewer` so nobody reads a constraint as a finding.
+
+    THE NOISE MAGNITUDE ITSELF: ASSERTED VS CALIBRATED
+    ----------------------------------------------------
+    `rubric.calibration` (see `reliability.calibrate_noise_model`) is a
+    COMPUTED artefact, never loaded from rubric.yaml by `load_rubric` — a
+    caller (`Pipeline.calibrate`) attaches it explicitly once dual-review
+    data pass every sufficiency gate. When it is absent, or present with
+    `provenance == "asserted"`, this function behaves exactly as before:
+    the direction sd and the quality log-sd are the constants in
+    `rubric.decision_stability`, asserted rather than measured. When it is
+    present with `provenance == "reviewer_disagreement"`, the direction sd
+    becomes the calibrated pooled scalar `sigma_hat`, and — only if the
+    caller also supplies `quality_items` (the raw per-applicant quality-item
+    scores, e.g. `[dict(a.quality) for a in pool]`, the same list
+    `specification_sensitivity` already takes) — the quality log-sd becomes
+    a PER-APPLICANT vector propagated through `Rubric.quality_scalar` by
+    `_quality_log_sd_vector`. Calibration is never per-direction and never a
+    covariance: see this module's history for why a scalar direction sd is
+    the smallest model the data actually support, and the escalation
+    triggers (`per_direction_ratio_max_min >= 2` at `n_double_scored >= 50`,
+    `within_applicant_error_correlation > 0.5`) that would change that.
     """
     cfg = _cfg(rubric)
     n_draws = int(n_draws or cfg.get("n_draws", 200))
-    dir_sd = float(cfg.get("direction_score_sd", 0.5))
-    provenance = str(cfg.get("direction_score_sd_provenance", "asserted"))
-    q_log_sd = float(cfg.get("quality_log_sd", 0.0625))
     bw_log_sd = float(cfg.get("bandwidth_log_sd", 0.10))
     n_boot = int(cfg.get("n_bootstrap", 200))
     hi = float(cfg.get("stable_admit", 0.85))
@@ -164,6 +228,32 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
     q = np.asarray(q, float)
     n = len(q)
     k = min(k, n)
+
+    cal = dict(getattr(rubric, "calibration", None) or
+              {"provenance": "asserted", "fallback_reason": "no_calibration_data",
+               "fallback_detail": "no dual-review calibration input was supplied",
+               "n_double_scored": 0, "n_raters": 0,
+               "independent_rating_attested": False})
+    cal_active = cal.get("provenance") == "reviewer_disagreement"
+
+    asserted_dir_sd = float(cfg.get("direction_score_sd", 0.5))
+    asserted_dir_provenance = str(cfg.get("direction_score_sd_provenance", "asserted"))
+    if cal_active:
+        dir_sd = float(cal["direction"]["sigma_hat"])
+        dir_provenance = "reviewer_disagreement"
+    else:
+        dir_sd = asserted_dir_sd
+        dir_provenance = asserted_dir_provenance
+
+    asserted_q_log_sd = float(cfg.get("quality_log_sd", 0.0625))
+    q_cal_active = cal_active and quality_items is not None
+    if q_cal_active:
+        q_sd = _quality_log_sd_vector(quality_items, rubric, cal["quality"]["per_item_sd"])
+        q_log_sd_provenance = "reviewer_disagreement"
+    else:
+        q_sd = np.full(n, asserted_q_log_sd)
+        q_log_sd_provenance = "asserted"
+
     rng = np.random.default_rng(seed)
 
     if reference_cohort is None:
@@ -177,9 +267,22 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
 
     counts = np.zeros(n)
     runs: list[list[int]] = []
+    # Realised sd of the actual clipped direction-score perturbation, pooled
+    # over every cell and every draw — reported alongside the nominal dir_sd
+    # rather than used to rescale it. On a pool with cells at the 0/4
+    # boundary, clip(X + N(0, dir_sd), 0, 4) is not mean-preserving and its
+    # realised sd runs below the nominal one; see the noise-model docs.
+    diff_sum = 0.0
+    diff_sumsq = 0.0
+    diff_n = 0
     for _ in range(n_draws):
-        Xb = np.clip(X + rng.normal(0, dir_sd, X.shape), 0, 4)
-        qb = q * np.exp(rng.normal(0, q_log_sd, q.shape))
+        noise = rng.normal(0, dir_sd, X.shape)
+        Xb = np.clip(X + noise, 0, 4)
+        diff = Xb - X
+        diff_sum += float(diff.sum())
+        diff_sumsq += float((diff ** 2).sum())
+        diff_n += diff.size
+        qb = q * np.exp(rng.normal(0, 1, q.shape) * q_sd)
         alpha_b = float(boot[rng.integers(len(boot))])
         scale_b = float(np.exp(rng.normal(0, bw_log_sd)))
         # Every other argument is left at its default ON PURPOSE: those defaults
@@ -191,6 +294,9 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
                                  excluded=excluded)
         counts[sel] += 1
         runs.append(sel)
+
+    realised_dir_sd = (float(np.sqrt(max(diff_sumsq / diff_n - (diff_sum / diff_n) ** 2, 0.0)))
+                       if diff_n else 0.0)
 
     p = counts / n_draws
     se = np.sqrt(np.maximum(p * (1.0 - p), 0.0) / n_draws)
@@ -208,6 +314,25 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
     locked = sorted(int(i) for i in (preselected or []))
     excl = sorted(int(i) for i in (excluded or []))
 
+    if dir_provenance == "reviewer_disagreement":
+        n_dbl, n_rtr = cal["n_double_scored"], cal["n_raters"]
+        dir_caveat = (f"This direction-score noise model is MEASURED from reviewer "
+                     f"disagreement: {n_dbl} independently double-scored applicants "
+                     f"across {n_rtr} raters ({cal['estimation_method']}). sigma_hat="
+                     f"{dir_sd:.4f}, 95% bootstrap CI {cal['direction']['sigma_ci95']}. "
+                     f"Inclusion frequency remains conditional on this estimate and on "
+                     f"the fixed model specification — it is not an empirically "
+                     f"calibrated probability, and not a probability of admission.")
+    else:
+        reason = cal.get("fallback_detail")
+        dir_caveat = ("This noise model is declared, not estimated from reviewer "
+                     "data. Inclusion frequency is conditional on it and is not "
+                     "empirically calibrated."
+                     + (f" Calibration from supplied dual-review data was attempted "
+                        f"and did not activate: {reason}."
+                        if cal.get("fallback_reason") not in (None, "no_calibration_data")
+                        else ""))
+
     return {
         "analysis": "decision_stability",
         "version": "v1",
@@ -218,10 +343,18 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
         "n_draws": n_draws,
         "seed": seed,
         "noise_model": {
-            "direction_score_sd": dir_sd,
+            "direction_score_sd": round(dir_sd, 4),
             "direction_score_sd_units": "rubric points, per direction item",
-            "direction_score_sd_provenance": provenance,
-            "quality_log_sd": q_log_sd,
+            "direction_score_sd_provenance": dir_provenance,
+            "realised_direction_score_sd": round(realised_dir_sd, 4),
+            "quality_log_sd": {
+                "provenance": q_log_sd_provenance,
+                "per_applicant": bool(q_cal_active),
+                "value": (None if q_cal_active else round(asserted_q_log_sd, 4)),
+                "median": round(float(np.median(q_sd)), 4),
+                "min": round(float(q_sd.min()), 4),
+                "max": round(float(q_sd.max()), 4),
+            },
             "bandwidth_log_sd": bw_log_sd,
             "bandwidth_is_relative_to": "each draw's own median-heuristic bandwidth",
             "shrinkage_alpha": {
@@ -229,9 +362,8 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
                 "alpha_hat": round(alpha_hat, 4),
                 "bootstrap_sd": round(float(boot.std(ddof=1)) if len(boot) > 1 else 0.0, 4),
                 "n_bootstrap": n_boot},
-            "caveat": ("This noise model is declared, not estimated from reviewer "
-                       "data. Inclusion frequency is conditional on it and is not "
-                       "empirically calibrated."),
+            "caveat": dir_caveat,
+            "calibration": cal,
         },
         "inclusion_frequency": {int(i): round(float(v), 3) for i, v in enumerate(p)},
         "monte_carlo_se": {int(i): round(float(v), 4) for i, v in enumerate(se)},
@@ -245,7 +377,7 @@ def decision_stability(X, q, rubric, k: int = 25, n_draws: int | None = None,
         "stability_consensus_cohort": consensus,
         "reference_cohort": reference_cohort,
         "fixed_by_reviewer": {"locked": locked, "excluded": excl},
-        "tie_diagnostic": _tie_diagnostic(q, k, q_log_sd),
+        "tie_diagnostic": _tie_diagnostic(q, k, q_sd, provenance=q_log_sd_provenance),
         "stability_threshold_observed": {"threshold": hi, "n_clearing": len(stable),
                                          "seats": k, "pool": n},
         "framing": ("Inclusion frequency is the share of draws in which an applicant "

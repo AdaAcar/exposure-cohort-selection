@@ -67,9 +67,35 @@ def metrics(X, q, S, rubric, inclusion_frequency: dict | None = None,
     return out
 
 
+def _inclusion_frequency_note(noise_model: dict | None) -> str:
+    """`mean_inclusion_frequency` travels outside decision_stability into this
+    comparison table, so its provenance has to travel with it — a consumer
+    reading only the comparison must not see a bare frequency with no
+    indication of whether the noise model behind it was asserted or measured
+    from reviewer disagreement.
+    """
+    base = ("how often this cohort's members survive input noise under the ONE "
+           "fixed model specification")
+    tail = ("Says nothing about sensitivity to the model itself — read "
+           "specification sensitivity for that")
+    if not noise_model:
+        return f"{base}. {tail}."
+    if noise_model.get("direction_score_sd_provenance") == "reviewer_disagreement":
+        cal = noise_model.get("calibration", {})
+        return (f"{base}, using a noise model MEASURED from reviewer disagreement "
+               f"(n={cal.get('n_double_scored')} double-scored applicants, "
+               f"{cal.get('n_raters')} raters; direction sigma_hat="
+               f"{noise_model.get('direction_score_sd')}). Not an empirically "
+               f"calibrated probability of admission. {tail}")
+    return (f"{base}, using an ASSERTED, uncalibrated noise model (direction "
+           "scores are perturbed by a declared constant, not by measured "
+           f"reviewer disagreement). Not an empirically calibrated probability. {tail}")
+
+
 def compare_cohorts(X, q, rubric, cohorts: dict,
                     inclusion_frequency: dict | None = None,
-                    base_kwargs: dict | None = None) -> dict:
+                    base_kwargs: dict | None = None,
+                    noise_model: dict | None = None) -> dict:
     rows = {name: metrics(X, q, S, rubric, inclusion_frequency, base_kwargs)
             for name, S in cohorts.items() if S}
     names = list(rows)
@@ -105,26 +131,20 @@ def compare_cohorts(X, q, rubric, cohorts: dict,
                        f"at a selection ratio of {ratio:.2f}.")
     return {"cohorts": rows, "overlap": overlap, "verdict": verdict,
             "selection_ratio": round(ratio, 3),
+            # The full noise model — including its calibration status and,
+            # when calibrated, n_double_scored/n_raters/estimation_method —
+            # travels with `mean_inclusion_frequency` rather than living only
+            # in decision_stability, so a consumer of this table alone can
+            # tell the difference between an asserted and a measured number
+            # without going back to fetch decision_stability separately.
+            "noise_model": dict(noise_model) if noise_model else None,
             "metric_notes": {
                 "redundancy": "mean pairwise kernel similarity inside the cohort; "
                               "lower is more complementary",
                 "logdet": "batch volume — the objective itself",
                 "faultline": "share of variance on the strongest two-way split; "
                              "high means the batch may cleave into two cliques",
-                # This value travels outside the decision_stability object, so the
-                # caveat has to travel with it. A consumer reading the comparison
-                # table alone can otherwise see a frequency with no indication that
-                # the noise model behind it was asserted rather than measured.
-                "mean_inclusion_frequency": "how often this cohort's members survive "
-                                            "input noise under the ONE fixed model "
-                                            "specification, using an ASSERTED, "
-                                            "uncalibrated noise model (direction "
-                                            "scores are perturbed by a declared "
-                                            "constant, not by measured reviewer "
-                                            "disagreement). Not an empirically "
-                                            "calibrated probability. Says nothing "
-                                            "about sensitivity to the model itself — "
-                                            "read specification sensitivity for that",
+                "mean_inclusion_frequency": _inclusion_frequency_note(noise_model),
                 "selection_ratio": "seats divided by qualified pool. Composition can "
                                    "only differentiate when there is something to "
                                    "leave out; below ~0.4 is where it starts to matter."}}

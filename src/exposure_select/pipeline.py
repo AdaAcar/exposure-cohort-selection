@@ -27,6 +27,7 @@ from .evidence import artifact_spans, attach_documents
 from .ingest import load_applications
 from .qualify import (apply_proposals, disagreement_table, dual_review_sample,
                       qualified_set)
+from .reliability import calibrate_noise_model
 from .research import research_applicant, research_summary
 from .research_model import make_model
 from .robust import (classify_specifications, classify_stability, counterfactuals,
@@ -217,6 +218,42 @@ class Pipeline:
                                      reason=reason, reviewer_id=reviewer_id))
         return {"id": a.id, "flagged": a.flagged}
 
+    # -- reviewer-noise calibration -----------------------------------------
+    def calibrate(self, sheet_paths: list[str], *, attested_independent: bool = False,
+                  sampling: str = "unknown") -> dict:
+        """Estimate Stage-C decision-stability noise from independently
+        completed dual-review sheets (reliability.calibrate_noise_model).
+
+        Persisted to `calibration.json` in the run's output directory as a
+        versioned COMPUTED artefact — rubric.yaml stays the operator's
+        configuration and asserted fallback, never silently rewritten by
+        this. `stage_c` only sees it if this method has been called on the
+        current pipeline instance in the current process: calibration is
+        never auto-loaded, because activating it is a decision an operator
+        makes explicitly, not a side effect of restarting the server.
+
+        Falls back explicitly to `provenance: "asserted"` with a named
+        `fallback_reason` whenever the sufficiency gates in
+        `calibrate_noise_model` are not met — this never raises on
+        insufficient, non-independent or malformed calibration input, and
+        never substitutes a weak estimate without saying so.
+        """
+        result = calibrate_noise_model(sheet_paths, self.rubric,
+                                       attested_independent=attested_independent,
+                                       sampling=sampling)
+        self.rubric.calibration = result
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        payload = {"calibrated_at": stamp, "rubric_version": self.store.versions.rubric_version,
+                  **result}
+        (self.out / "calibration.json").write_text(
+            json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        self.store.versions.calibration_version = (
+            stamp if result["provenance"] == "reviewer_disagreement" else "none")
+        self.store.record(AuditEvent(
+            "__calibration__", "calibrate", final=result["provenance"],
+            reason=result.get("fallback_reason") or "", reviewer_id="operator"))
+        return payload
+
     # -- Stage C ----------------------------------------------------------
     def vectors(self, pool):
         X = np.array([[float(a.directions.get(k) or 0.0)
@@ -251,16 +288,20 @@ class Pipeline:
         for a in (pool[i] for i in sel):
             a.stage = "cohort"
 
+        # Quality items go in so that a change of ordinal coding is applied to X
+        # and to q together, and — when reviewer-noise calibration is active
+        # (self.rubric.calibration) — so decision_stability can propagate
+        # per-quality-item rater disagreement into a per-applicant log-q sd.
+        # Still only the qualified set, and still only that set's own scores —
+        # q is derived from these, so nothing new about the pool reaches the
+        # optimiser (PROJECT.md §5.2, §5.3).
+        quality_items = [dict(a.quality) for a in pool]
         stability = decision_stability(X, q, self.rubric, k=k, preselected=lock_i,
                                        excluded=excl_i, n_draws=n_draws,
-                                       reference_cohort=sel)
-        # Quality items go in so that a change of ordinal coding is applied to X
-        # and to q together. Still only the qualified set, and still only that
-        # set's own scores — q is derived from these, so nothing new about the
-        # pool reaches the optimiser (PROJECT.md §5.2, §5.3).
+                                       reference_cohort=sel, quality_items=quality_items)
         specs = specification_sensitivity(
             X, q, self.rubric, k=k, preselected=lock_i, excluded=excl_i,
-            quality_items=[dict(a.quality) for a in pool], reference_cohort=sel)
+            quality_items=quality_items, reference_cohort=sel)
 
         cf = counterfactuals(X, q, self.rubric, sel,
                              self._boundary_candidates(stability, sel))
@@ -269,7 +310,8 @@ class Pipeline:
             stability_consensus=stability["stability_consensus_cohort"],
             human=[pos[h] for h in (human or []) if h in pos])
         cmp = compare_cohorts(X, q, self.rubric, cohorts,
-                              inclusion_frequency=stability["inclusion_frequency"])
+                              inclusion_frequency=stability["inclusion_frequency"],
+                              noise_model=stability["noise_model"])
 
         for x in (locked or []):
             self.store.record(AuditEvent(x, "lock", reviewer_id="reviewer"))

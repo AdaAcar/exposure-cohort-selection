@@ -171,6 +171,30 @@ a{color:#185fa5}
   </div>
   <div class="hint" style="margin-top:6px">Noise draws affect decision stability only.
    Specification sensitivity is deterministic and always runs the same named specifications.</div></div>
+
+  <div class="card" id="calcard">
+   <h3>Reviewer-noise calibration <span id="calstatus"></span></h3>
+   <p class="lead" style="margin-bottom:8px">Decision stability's direction-score noise is an
+    <b>asserted</b> constant (rubric.yaml) until you calibrate it here from independent dual-review
+    sheets — the same CSV format the reviewer-confirmation sheets already use. It needs at least
+    two independently completed sheets, at least 20 applicants fully double-scored in both, and your
+    explicit confirmation that the second rating was made blind — that cannot be inferred from the
+    sheets themselves, so it is never assumed. Anything short of that falls back to the asserted
+    default and says why; it never silently guesses.</p>
+   <div class="row mid">
+    <div><label>Dual-review sheets (2 or more)</label>
+     <input type="file" id="calsheets" accept=".csv" multiple></div>
+    <div><label>How were these applicants selected for double-review?</label>
+     <select id="calsampling"><option value="random">random sample</option>
+      <option value="stratified">stratified (borderline/unusual cases oversampled)</option>
+      <option value="unknown" selected>not sure</option></select></div>
+    <div><label><input type="checkbox" id="calattest"> I confirm these ratings were made
+     independently and blind (unchecked by default — this cannot be inferred)</label></div>
+    <button class="go" id="calrun">Calibrate</button>
+   </div>
+   <div id="calout"></div>
+  </div>
+
   <div id="cohortout"></div>
 </section>
 
@@ -500,8 +524,13 @@ function renderTable(){
  // it is restated wherever the column appears.
  if(COHORT){
   const nm=COHORT.decision_stability.noise_model;
+  const measured=nm.direction_score_sd_provenance==="reviewer_disagreement";
+  const label=measured?
+    `<b>measured</b> (direction_score_sd_provenance: reviewer_disagreement, n=`+
+    `${nm.calibration.n_double_scored} double-scored, ${nm.calibration.n_raters} raters)`:
+    `<b>${esc(nm.direction_score_sd_provenance)}</b> (direction_score_sd_provenance)`;
   $("#freqcaveat").innerHTML=`<b>freq (noise)</b> is the share of ${COHORT.n_draws}
-   draws in which the applicant was selected, under an <b>${esc(nm.direction_score_sd_provenance)}</b>
+   draws in which the applicant was selected, under a ${label}
    noise model (direction scores ±${nm.direction_score_sd} rubric points per item) — not an
    empirically calibrated probability, and not a probability of admission.
    <b>specs</b> is a count out of ${mspec} named model specifications, not a rate.`;
@@ -685,6 +714,64 @@ function scale(group,key,val){
   <input class="sc ${val==null?"empty":""}" data-g="${group}" data-k="${esc(key)}" type="number" min="0" max="4" value="${val==null?"":val}"></div>`;
 }
 
+/* ---------- Reviewer-noise calibration ---------- */
+$("#calrun").onclick=async()=>{
+ const files=[...($("#calsheets").files||[])];
+ if(files.length<2){$("#calout").innerHTML=
+   '<div class="note">Upload at least two independently completed review sheets.</div>';
+  return;}
+ busy($("#calrun"),true);
+ try{
+  const sheets=await Promise.all(files.map(f=>f.text()));
+  const j=await post("/api/calibrate",{sheets,
+   attested_independent:$("#calattest").checked, sampling:$("#calsampling").value});
+  renderCalibration(j);
+ }catch(e){$("#calout").innerHTML=`<div class="note">${esc(e.message)}</div>`;}
+ busy($("#calrun"),false,"Calibrate");};
+
+function renderCalibration(cal){
+ const measured=cal.provenance==="reviewer_disagreement";
+ $("#calstatus").innerHTML=measured?
+   '<span class="tag hot">measured from reviewer disagreement</span>':
+   '<span class="tag amb">asserted fallback — not calibrated</span>';
+ if(!measured){
+  $("#calout").innerHTML=`<div class="note"><b>Calibration did not activate.</b>
+   ${esc(cal.fallback_detail||cal.fallback_reason||"")}.
+   ${cal.n_double_scored!=null?`${cal.n_double_scored} applicant(s) were fully double-scored across `+
+    `${cal.n_raters||0} rater(s)`+(cal.disagreement_rate!=null?
+     `, disagreement rate ${cal.disagreement_rate}`:"")+".":""}
+   Decision stability keeps using the asserted rubric.yaml constants until this is resolved —
+   never a weak estimate in place of that.</div>`;
+  return;
+ }
+ const d=cal.direction, q=cal.quality;
+ $("#calout").innerHTML=`
+  <div class="stats">
+   <div class="stat"><b>${cal.n_double_scored}</b><span>double-scored applicants</span></div>
+   <div class="stat"><b>${cal.n_raters}</b><span>raters</span></div>
+   <div class="stat"><b>${d.sigma_hat}</b><span>direction sigma_hat</span></div>
+   <div class="stat"><b>${d.sigma_ci95[0]}–${d.sigma_ci95[1]}</b><span>95% bootstrap CI</span></div>
+   <div class="stat"><b>${cal.disagreement_rate}</b><span>disagreement rate</span></div>
+  </div>
+  <div class="ok">Measured from reviewer disagreement (${esc(cal.estimation_method)}), n=${cal.n_double_scored}
+   applicants × ${cal.n_raters} raters. Sigma is never shown without that n. Compose now to see it
+   drive decision stability's noise draws — deterministic selection, qualification and specification
+   sensitivity are unaffected by this.</div>
+  <div class="hint" style="margin:8px 0"><b>Per-direction sd</b> (diagnostic only — a single pooled
+   scalar still drives the draws; a per-direction vector activates only at n≥50 and a max/min ratio
+   ≥2): ${Object.entries(d.per_direction_sd).map(([k,v])=>`${esc(k)} ${v??"—"}`).join(" · ")}.
+   Max/min ratio ${d.per_direction_ratio_max_min ?? "—"}.
+   ${cal.within_applicant_error_correlation!=null?
+     ` Within-applicant (halo) error correlation ≈ ${cal.within_applicant_error_correlation}.`:""}</div>
+  <div class="hint"><b>Per-quality-item sd</b> (propagated per applicant into decision stability's
+   log-quality noise by the delta method once you Compose):
+   ${Object.entries(q.per_item_sd).map(([k,v])=>`${esc(k)} ${v??"—"}`).join(" · ")}</div>
+  <div class="hint" style="margin-top:6px">Leniency spread between raters: ${cal.leniency_spread}.
+   Sampling: ${esc(cal.sampling)}${cal.sampling==="stratified"?
+     " — borderline/unusual cases were oversampled, so this is likely an UPPER bound on typical "+
+     "disagreement, not a pool average.":""}</div>`;
+}
+
 /* ---------- Stage C ---------- */
 $("#run").onclick=async()=>{busy($("#run"),true);
  try{const j=await post("/api/compose",{k:Number($("#k").value),n_draws:Number($("#runs").value),
@@ -727,11 +814,27 @@ function renderCohort(j){
    <div class="stat"><b>${j.n_draws}</b><span>noise draws</span></div>
    <div class="stat"><b>${j.mean_pairwise_jaccard}</b><span>mean pairwise overlap</span></div></div>
   <div class="amb">${esc(ds.framing)}</div>
-  <div class="note"><b>Declared noise model — ${esc(nm.direction_score_sd_provenance)}, not measured.</b>
-   Direction scores ±${nm.direction_score_sd} rubric points per item · log-quality sd ${nm.quality_log_sd} ·
-   bandwidth sd ${nm.bandwidth_log_sd} relative to each draw's own · shrinkage alpha
-   ${nm.shrinkage_alpha.alpha_hat} ± ${nm.shrinkage_alpha.bootstrap_sd} (bootstrap over
-   ${nm.shrinkage_alpha.n_bootstrap} resamples).<br>${esc(nm.caveat)}</div>
+  ${(()=>{
+    const measured=nm.direction_score_sd_provenance==="reviewer_disagreement";
+    const qsd=nm.quality_log_sd;
+    const qsdText=qsd.per_applicant?
+      `log-quality sd ${qsd.median} per applicant (measured, range ${qsd.min}–${qsd.max})`:
+      `log-quality sd ${qsd.value} (asserted)`;
+    const heading=measured?
+      "Measured noise model — from reviewer disagreement, never shown without its sample size.":
+      `Declared noise model — ${esc(nm.direction_score_sd_provenance)}, not measured.`;
+    const sampleLine=measured?
+      `Based on ${nm.calibration.n_double_scored} double-scored applicants across `+
+      `${nm.calibration.n_raters} raters (${esc(nm.calibration.estimation_method)}); `+
+      `95% bootstrap CI ${nm.calibration.direction.sigma_ci95[0]}–`+
+      `${nm.calibration.direction.sigma_ci95[1]}. `:"";
+    return `<div class="note"><b>${heading}</b>
+     Direction scores ±${nm.direction_score_sd} rubric points per item (realised ±
+     ${nm.realised_direction_score_sd} after the 0–4 clip) · ${qsdText} ·
+     bandwidth sd ${nm.bandwidth_log_sd} relative to each draw's own · shrinkage alpha
+     ${nm.shrinkage_alpha.alpha_hat} ± ${nm.shrinkage_alpha.bootstrap_sd} (bootstrap over
+     ${nm.shrinkage_alpha.n_bootstrap} resamples). ${sampleLine}<br>${esc(nm.caveat)}</div>`;
+  })()}
   ${td.applicable?`<div class="hint" style="margin:8px 0"><b>Tie diagnostic:</b>
     ${td.n_within_one_noise_sd_of_seat_k} applicants sit within one declared noise sd
     (${td.declared_quality_noise_sd_at_seat_k}) of the last seat's quality

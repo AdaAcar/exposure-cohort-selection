@@ -17,50 +17,10 @@ Completed means merged to main and tests passing.
 In order. Each item is a decision point, not a commitment — later items may be
 dropped if the earlier ones do not earn them.
 
-The Stage-C robustness redesign is done and sits under "Completed" below, on
-`feat/stage-c-robustness`. It surfaced one follow-up, which is now first in
-line.
-
-### Calibrate the decision-stability noise model **[planned]**
-
-Calibrate the decision-stability noise model from measured reviewer
-disagreement / reliability data before pilot interpretation.
-
-- `decision_stability.direction_score_sd` is currently **asserted** at 0.5
-  rubric points per direction item. Nobody has checked it against what
-  reviewers actually disagree by, and it is reported as `asserted`
-  everywhere it is shown.
-- `reliability.py` already computes per-item Krippendorff's α, ICC(2,1) and
-  rater leniency spread from dual-review sheets. That is the calibration
-  source; it needs dual-review data, not new machinery.
-- Decide whether the sd should be per-item rather than one global constant —
-  the reliability report is already per-item, and the items almost certainly
-  do not agree equally well.
-- Until this lands, inclusion frequency is conditional on a guess. Do not
-  present it to a reviewer as though it were calibrated.
-
-Why this matters more than it looks — measured on the synthetic stress pool
-during the redesign, holding everything else fixed:
-
-| `direction_score_sd` | stable admits (of 25, threshold 0.85) |
-|---|---|
-| 0.0 | 17 |
-| 0.1 | 3 |
-| 0.25 | 2 |
-| 0.5 (asserted) | 0 |
-
-The asserted value, not the old conflation, is what decides whether the
-result looks settled or diffuse. Splitting the analyses was still correct and
-necessary — it was a semantics defect regardless — but it did not by itself
-concentrate the frequency, and nobody should expect the next change to
-either. `test_stability_concentrates_as_the_asserted_noise_falls` pins this
-decomposition so it cannot be quietly forgotten.
-
-Do **not** respond to a diffuse result by lowering the 0.85 threshold. On the
-stress pool the tie diagnostic reports 44 applicants sitting within one
-declared noise sd of the last seat, with a quality gap of 0.016 to the next —
-if that survives calibration, the honest finding is "the marginal seats are
-ties", not "the threshold is too high".
+The Stage-C robustness redesign and its reviewer-noise calibration follow-up
+are both done and sit under "Completed" below — implemented and verified on
+`feat/stage-c-robustness`, not yet merged to main. The next decision point is
+composition strength, not measurement noise.
 
 ### Stage-C quality/composition control **[planned]**
 
@@ -132,13 +92,52 @@ Findings driving this item:
 - Measure search quality / latency / failure modes.
 - Decide later whether a paid provider is necessary.
 
+### Reviewer workflow and UI redesign **[planned]**
+
+The final product-facing phase before pilot release, placed after the
+analytical/model work above and before "Later phases" below. Not
+cosmetic-only — the current interface exposes too many internal states
+(eight overlapping queues, raw diagnostics on equal footing with decisions)
+and is confusing to operate day to day. Absorbs the earlier "presentation
+polish" item; not tracked as a separate pass.
+
+- Simplify primary navigation to five screens: Load, Triage, Review, Cohort,
+  Audit. Move Advanced / raw diagnostics behind secondary disclosure, not
+  primary navigation.
+- Replace the overlapping top-level queues with one primary workflow state
+  per applicant — Review now / Hold / Reviewed. Keep evidence conflict,
+  ambiguous triage, manual verification, etc. as reasons/badges under that
+  state rather than as competing queues.
+- Rank every applicant by triage priority, including held applicants, and
+  make explicit that the rank means "who should receive reviewer attention
+  first" — never "who should be admitted" (the distinction PROJECT.md §3.3–
+  3.4 draws between triage attention and admission).
+- For held applicants: suppress urgent-looking Verify actions; show
+  evidence as pending / review-if-promoted rather than as an open task.
+- Review workspace: applicant, evidence and claims prominent; rubric and
+  proposed assessment alongside; Save & next by priority; visible review
+  progress.
+- Cohort screen: prominently compare "Top 25 by individual quality" against
+  the Exposure-recommended cohort, show exactly which applicants differ
+  between them, and for each substitution explain why the lower-ranked
+  applicant entered, why the higher-ranked one was left out, and how it
+  moves quality, concentration and coverage. Preserve the full
+  individual-quality ranking so a reviewer can see the system does not
+  simply take the top 25.
+- The quality/composition frontier surfaces here eventually, once "Stage-C
+  quality/composition control" above exists — this phase covers the
+  presentation, not the underlying mechanism; do not re-derive it here.
+- Progressive disclosure throughout: decision → why → evidence → technical
+  diagnostics. The primary interface must not require understanding the
+  DPP, the kernel, inclusion-frequency semantics or internal queue names to
+  operate it.
+
 ### Later phases **[planned]**
 
 Unchanged from PROJECT.md §6, listed there in more detail:
 
 - Held-tail safety audit.
 - Pilot metrics.
-- Presentation polish.
 - Pilot-ready release.
 
 ---
@@ -201,6 +200,8 @@ Merged to main, tests passing.
 - Queue-first reviewer workspace.
 - Normalized evidence layer.
 - Stage-C robustness redesign (see below).
+- Stage-C reviewer-noise calibration (see below) — implemented and verified
+  on `feat/stage-c-robustness`, not yet merged to main.
 - LinkedIn/CV PDF ingestion.
 - Explicit document mapping.
 - Turkish/Unicode-safe document matching.
@@ -280,10 +281,105 @@ quality.
   `mean_inclusion_probability` → `mean_inclusion_frequency` rename.
 - Stress fixture, 200 draws / 12 specifications: old mixed output gave 1 robust
   admit of 25 with 24 seats contested; new decision stability gives 0 stable
-  admits at the same threshold (the asserted noise model, see the calibration
-  item above); new specification sensitivity gives 10 of 25 seats held under
-  all 12 specifications, 21 in ≥8, no degenerate specifications, and coding as
-  the most influential axis at 0.43 min overlap.
+  admits at the same threshold (the asserted noise model, see "Stage-C
+  reviewer-noise calibration" below); new specification sensitivity gives 10
+  of 25 seats held under all 12 specifications, 21 in ≥8, no degenerate
+  specifications, and coding as the most influential axis at 0.43 min
+  overlap.
+
+### Stage-C reviewer-noise calibration
+
+Implemented and verified on `feat/stage-c-robustness` — **not yet merged to
+main**. Replaces the asserted-only `decision_stability` noise model with an
+optional empirically-calibrated one, estimated from independent dual-review
+sheets, while keeping the asserted rubric.yaml constants as the explicit
+fallback whenever calibration data are absent or insufficient.
+
+**What it does**
+
+- Direction-score noise (`direction_score_sd`) is estimated from the
+  two-way random-effects residual mean square of independent dual ratings
+  (`reliability.calibrate_noise_model`) — not from Krippendorff's α or
+  ICC(2,1) directly. Both are reliability *ratios* that depend on the
+  spread of whoever happened to be double-scored, not an absolute error
+  scale; the same true rater error can produce different α on a wide vs. a
+  narrow calibration sample, which α/ICC are reported alongside as a
+  cross-check but never fed into the noise model itself.
+- Quality-item disagreement is estimated the same way, per item, then
+  propagated into a **per-applicant** log-q uncertainty through
+  `Rubric.quality_scalar`'s own weights by the delta method
+  (`robust._quality_log_sd_vector`) — not a second global constant.
+- Calibration activates only when the supplied dual-review data clear every
+  sufficiency gate: at least 2 distinct raters, at least 20 completely
+  double-scored applicants, explicit independent/blind-rating attestation
+  (default **off** in the UI — blindness cannot be inferred from the data),
+  and a disagreement rate of at least 5%.
+- Any gate failure falls back **explicitly** to the asserted rubric.yaml
+  constants, with a named `fallback_reason` (`single_rater` /
+  `blindness_not_attested` / `insufficient_double_scored` /
+  `implausible_agreement` / `malformed_calibration_input`) — never a silent
+  substitution of a weak estimate.
+- The `implausible_agreement` gate exists specifically because this
+  repository's own `out/audit.jsonl` has 793 (applicant, item) pairs
+  re-submitted by the same reviewer, every one byte-identical — a naive
+  estimator reading that as agreement would report zero noise and present a
+  falsely "settled" cohort. Calibration never reads audit history; it only
+  reads independently-supplied review sheets, and sheets with implausibly
+  low disagreement are rejected as data, not treated as evidence of a
+  perfect rubric.
+- Provenance (`asserted` / `reviewer_disagreement`) and, when calibrated,
+  the sample size behind it are reachable from every surface that shows an
+  inclusion frequency — the Cohort tab's noise-model box, the Advanced
+  table's caveat, and the Compare tab's `mean_inclusion_frequency` note.
+  Sigma is never shown without its `n`.
+
+**Do not overclaim.** Calibration is a measurement, not a lever toward more
+stable admits — it may leave the result equally or *more* diffuse than the
+asserted default. The asserted `direction_score_sd = 0.5` corresponds to
+roughly α ≈ 0.86 on a plausible rater-error model, which is an unusually
+well-behaved rubric; a real calibration is at least as likely to raise the
+noise as to lower it.
+
+**Corrects a stale claim this ticket used to make.** The `direction_score_sd`
+sweep previously quoted here (0.0 → 17, 0.1 → 3, 0.25 → 2, 0.5 → 0 stable
+admits) implicitly zeroed `quality_log_sd` at the same time. At the rubric's
+actual asserted `quality_log_sd = 0.0625`, `direction_score_sd = 0` alone
+gives **8** stable admits, not 17 — `quality_log_sd` was the more influential
+constant on this fixture, not `direction_score_sd` as originally assumed.
+Both are now calibrated together, not only the one this ticket originally
+named.
+
+**Verified**
+
+- Full suite **176/176** passing (was 156; +20 tests).
+- Deterministic Stage-C recommendation is bit-identical with and without
+  calibration active — selected cohort, pick order, `meta`, `atypicality`
+  checked directly, and the RNG draw sequence itself confirmed identical
+  when calibration is absent, not merely equal outputs by chance.
+- `specification_sensitivity`'s entire payload is bit-identical whether or
+  not calibration is active — calibration has no code path into it.
+- Qualification, applicant scores, and the audit log's score/confirm/
+  override trail are unchanged by calibrating; calibrating appends exactly
+  one `calibrate` audit event and nothing else.
+- Stress fixture (n=200, k=25), calibrated end to end through the real
+  pipeline at several plausible nominal σ:
+
+  | nominal σ | σ̂ (measured) | stable admits | mean pairwise Jaccard |
+  |---|---|---|---|
+  | 0.35 | 0.330 | 1 | 0.255 |
+  | 0.50 | 0.493 | 0 | 0.240 |
+  | 0.65 | 0.619 | 0 | 0.232 |
+  | 0.85 | 0.753 | 0 | 0.230 |
+
+  Consistent with "do not overclaim" above: calibration did not concentrate
+  the result on this fixture.
+- Manual browser smoke test against the real `serve.py` app: loaded and
+  qualified 20 applicants, composed under the asserted default, calibrated
+  from two independently-generated dual-review sheets, recomposed, and
+  confirmed the Cohort / Advanced / Compare surfaces all switched to
+  reporting "measured from reviewer disagreement" with `n` and raters
+  shown, while the attestation checkbox stayed unchecked by default
+  throughout.
 
 ### Phase 2A — bounded claim-driven external evidence research (read-only)
 
@@ -401,9 +497,9 @@ production file.
 
 ## Elsewhere
 
-Product priorities beyond the research layer — reviewer workspace UX,
-review-queue prioritisation, held-tail safety auditing, real application
-ingestion, retrospective Recall@M validation, reviewer-time measurement,
-cohort decision UX, real-data validation, outreach-ready deployment — are
-listed in PROJECT.md §6 and in README.md's "Still open". They are not
+Product priorities beyond the research layer and beyond "Reviewer workflow
+and UI redesign" above — review-queue prioritisation, held-tail safety
+auditing, real application ingestion, retrospective Recall@M validation,
+reviewer-time measurement, real-data validation, outreach-ready deployment —
+are listed in PROJECT.md §6 and in README.md's "Still open". They are not
 duplicated here; this file tracks what is actually in flight.

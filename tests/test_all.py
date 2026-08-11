@@ -46,7 +46,7 @@ from exposure_select.interactions import Interaction, InteractionLog  # noqa: E4
 from exposure_select.pipeline import Pipeline, queues, scaling_projection  # noqa: E402
 from exposure_select.qualify import qualified_set  # noqa: E402
 from exposure_select.reliability import (  # noqa: E402
-    halo_diagnostic, icc, krippendorff_alpha)
+    calibrate_noise_model, halo_diagnostic, icc, krippendorff_alpha)
 from exposure_select.research import (  # noqa: E402
     DiscoveredSource, entity_terms, generate_queries, query_allowed,
     research_applicant, research_summary, select_consequential_claims)
@@ -54,7 +54,7 @@ from exposure_select.research_model import (  # noqa: E402
     ClassificationRequest, ClassificationResult, DeterministicResearchModel,
     OllamaResearchModel, ResearchModel)
 from exposure_select.robust import (  # noqa: E402
-    FIXED_SPECIFICATION, counterfactuals, decision_stability)
+    FIXED_SPECIFICATION, _quality_log_sd_vector, counterfactuals, decision_stability)
 from exposure_select.sensitivity import (  # noqa: E402
     REFERENCE_SPECIFICATION, SPECIFICATIONS, specification_sensitivity)
 from exposure_select.search import (  # noqa: E402
@@ -440,6 +440,471 @@ def test_halo_detects_a_single_factor():
     one_factor = np.clip(rng.normal(size=(150, 1)) + rng.normal(0, .25, (150, 8)) + 2, 0, 4)
     assert halo_diagnostic(independent)["pc1_variance_share"] < 0.45
     assert halo_diagnostic(one_factor)["pc1_variance_share"] > 0.6
+
+
+def test_icc_exposes_residual_mean_square_without_changing_icc_semantics():
+    """calibrate_noise_model's estimand is sqrt(mse), the same two-way model's
+    residual term ICC was already computing and discarding. This pins that
+    the ADDED keys are correct and the ORIGINAL keys are untouched."""
+    perfect = np.array([[1, 1], [2, 2], [3, 3], [4, 4], [0, 0]], float)
+    d = icc(perfect)
+    assert abs(d["icc_2_1"] - 1.0) < 1e-9          # unchanged semantics
+    assert abs(d["mse"]) < 1e-9                    # no residual when raters agree
+    assert d["df"] == (5 - 1) * (2 - 1)
+    assert abs(d["ss_resid"] - d["mse"] * d["df"]) < 1e-9
+
+    rng = np.random.default_rng(3)
+    T = rng.uniform(0, 4, 300)
+    Y = np.stack([T + rng.normal(0, 0.5, 300), T + rng.normal(0, 0.5, 300)], axis=1)
+    d2 = icc(Y)
+    assert abs(np.sqrt(d2["mse"]) - 0.5) < 0.08     # recovers the injected sigma
+    assert d2["df"] == 299
+
+
+# --- Stage-C reviewer-noise calibration --------------------------------------
+
+def _write_review_sheet(path, rubric, ids, scores):
+    import csv as _csv
+    items = rubric.direction_keys + rubric.quality_keys
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = _csv.writer(f)
+        w.writerow(["id"] + items)
+        for u in ids:
+            row = scores.get(u, {})
+            w.writerow([u] + ["" if row.get(it) is None else row.get(it) for it in items])
+
+
+def _dual_review_sheets(tmpdir, rubric, n=40, sigma=0.5, seed=0, n_raters=2,
+                        leniency=None, drop_frac=0.0):
+    """Synthetic independent dual-review sheets. Each (applicant, item) has a
+    true latent value plus N(0, sigma) rater error, rounded and clipped to
+    [0, 4] — the same bounded-ordinal shape real rubric scores have.
+    `drop_frac` randomly blanks cells to test incompleteness handling.
+    """
+    rng = np.random.default_rng(seed)
+    items = rubric.direction_keys + rubric.quality_keys
+    ids = [f"C{i:03d}" for i in range(n)]
+    true = {u: {it: float(rng.integers(0, 5)) for it in items} for u in ids}
+    leniency = leniency or [0.0] * n_raters
+    paths = []
+    for r in range(n_raters):
+        scores = {}
+        for u in ids:
+            row = {}
+            for it in items:
+                if drop_frac and rng.random() < drop_frac:
+                    row[it] = None
+                    continue
+                v = true[u][it] + leniency[r] + rng.normal(0, sigma)
+                row[it] = float(np.clip(round(v), 0, 4))
+            scores[u] = row
+        p = Path(tmpdir) / f"sheet_{r}.csv"
+        _write_review_sheet(p, rubric, ids, scores)
+        paths.append(str(p))
+    return paths, true, ids
+
+
+def test_calibration_recovers_known_sigma_and_is_not_the_reliability_ratio():
+    """The estimand is an absolute error sd on the rating scale, not ICC/alpha
+    — the same true sigma must recover to about the same sigma_hat regardless
+    of how spread the calibration sample's true scores happen to be, while
+    ICC/alpha (ratios) are free to differ."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+        paths_a, _, _ = _dual_review_sheets(d1, r, n=100, sigma=0.5, seed=1)
+        cal_a = calibrate_noise_model(paths_a, r, attested_independent=True,
+                                      min_double_scored=20)
+        assert cal_a["provenance"] == "reviewer_disagreement"
+        assert 0.30 < cal_a["direction"]["sigma_hat"] < 0.75
+
+        # A second calibration sample, same true sigma, generated independently.
+        paths_b, _, _ = _dual_review_sheets(d2, r, n=100, sigma=0.5, seed=99)
+        cal_b = calibrate_noise_model(paths_b, r, attested_independent=True,
+                                      min_double_scored=20)
+        assert abs(cal_a["direction"]["sigma_hat"] - cal_b["direction"]["sigma_hat"]) < 0.15
+
+
+def test_increasing_disagreement_increases_calibrated_sigma():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    sigmas = (0.35, 0.7, 1.2)
+    hats = []
+    for s in sigmas:
+        with tempfile.TemporaryDirectory() as d:
+            paths, _, _ = _dual_review_sheets(d, r, n=80, sigma=s, seed=7)
+            cal = calibrate_noise_model(paths, r, attested_independent=True,
+                                        min_double_scored=20)
+            assert cal["provenance"] == "reviewer_disagreement", cal.get("fallback_reason")
+            hats.append(cal["direction"]["sigma_hat"])
+    assert hats == sorted(hats), hats
+    assert hats[-1] > hats[0]
+
+
+def test_identical_resubmissions_never_calibrate():
+    """The out/audit.jsonl case: every repeated write from the SAME reviewer
+    in this codebase's own real audit log is byte-identical (793 of 793
+    repeat cells, checked by hand against the live file). An estimator that
+    read exact resubmission as agreement would report sigma_hat = 0 and
+    present a settled cohort that is really an artefact of how the web app
+    re-POSTs the whole form on every save. This is the guard against that:
+    two 'independent' sheets with zero disagreement must fall back, never
+    calibrate to zero."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, true, ids = _dual_review_sheets(d, r, n=40, sigma=0.0, seed=2)
+        cal = calibrate_noise_model(paths, r, attested_independent=True,
+                                    min_double_scored=20)
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"] == "implausible_agreement"
+        assert cal["disagreement_rate"] == 0.0
+
+
+def test_single_rater_falls_back():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.5, seed=3, n_raters=1)
+        cal = calibrate_noise_model(paths, r, attested_independent=True)
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"] == "single_rater"
+        assert cal["n_raters"] == 1
+        assert cal["n_double_scored"] == 0
+        assert "direction" not in cal and "quality" not in cal
+
+
+def test_unattested_independence_falls_back():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.5, seed=4)
+        cal = calibrate_noise_model(paths, r, attested_independent=False)
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"] == "blindness_not_attested"
+
+
+def test_insufficient_double_scored_falls_back_explicitly():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=15, sigma=0.5, seed=5)
+        cal = calibrate_noise_model(paths, r, attested_independent=True,
+                                    min_double_scored=20)
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"] == "insufficient_double_scored"
+        assert cal["n_double_scored"] == 15
+
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=25, sigma=0.5, seed=5)
+        cal = calibrate_noise_model(paths, r, attested_independent=True,
+                                    min_double_scored=20)
+        assert cal["provenance"] == "reviewer_disagreement"
+
+
+def test_malformed_or_sparse_calibration_input_fails_safely():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    # 1. Nonexistent files.
+    cal = calibrate_noise_model(["/no/such/file_a.csv", "/no/such/file_b.csv"], r,
+                                attested_independent=True)
+    assert cal["provenance"] == "asserted"
+    assert cal["fallback_reason"] == "malformed_calibration_input"
+
+    # 2. No shared applicant ids between sheets.
+    with tempfile.TemporaryDirectory() as d:
+        _write_review_sheet(Path(d) / "a.csv", r, ["X1"], {})
+        _write_review_sheet(Path(d) / "b.csv", r, ["Y1"], {})
+        cal = calibrate_noise_model([str(Path(d) / "a.csv"), str(Path(d) / "b.csv")], r,
+                                    attested_independent=True)
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"] == "insufficient_double_scored"
+        assert cal["n_double_scored"] == 0
+
+    # 3. Sparse: half the cells blank, so few rows are fully complete.
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.5, seed=6, drop_frac=0.6)
+        cal = calibrate_noise_model(paths, r, attested_independent=True,
+                                    min_double_scored=20)
+        assert cal["provenance"] == "asserted"          # does not raise
+        assert cal["fallback_reason"] in ("insufficient_double_scored",
+                                          "implausible_agreement")
+
+    # 4. A garbled cell (non-numeric) does not crash calibration either.
+    with tempfile.TemporaryDirectory() as d:
+        items = r.direction_keys + r.quality_keys
+        import csv as _csv
+        with open(Path(d) / "a.csv", "w", newline="") as f:
+            w = _csv.writer(f); w.writerow(["id"] + items)
+            w.writerow(["Z1"] + ["not_a_number"] * len(items))
+        with open(Path(d) / "b.csv", "w", newline="") as f:
+            w = _csv.writer(f); w.writerow(["id"] + items)
+            w.writerow(["Z1"] + ["2"] * len(items))
+        cal = calibrate_noise_model([str(Path(d) / "a.csv"), str(Path(d) / "b.csv")], r,
+                                    attested_independent=True)
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"] == "malformed_calibration_input"
+
+
+def test_fallback_reason_is_always_present_and_named_when_calibration_is_rejected():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    cases = []
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=15, sigma=0.5, seed=8)
+        cases.append(calibrate_noise_model(paths, r, attested_independent=True,
+                                           min_double_scored=20))
+    with tempfile.TemporaryDirectory() as d:
+        cases.append(calibrate_noise_model(
+            [str(Path(d) / "missing_a.csv"), str(Path(d) / "missing_b.csv")],
+            r, attested_independent=True))
+    with tempfile.TemporaryDirectory() as d:
+        _write_review_sheet(Path(d) / "empty_a.csv", r, [], {})
+        _write_review_sheet(Path(d) / "empty_b.csv", r, [], {})
+        cases.append(calibrate_noise_model(
+            [str(Path(d) / "empty_a.csv"), str(Path(d) / "empty_b.csv")],
+            r, attested_independent=True))
+    for cal in cases:
+        assert cal["provenance"] == "asserted"
+        assert cal["fallback_reason"]
+        assert cal.get("fallback_detail")
+
+
+def test_quality_log_sd_vector_matches_the_delta_method_by_hand():
+    """d(log q_i)/d(v_ik) = (w_k/W)/(v_ik+eps); Var(log q_i) = sum_k that^2 *
+    sigma_k^2 — computed against the ACTUAL rubric weights and eps=0.25, by
+    hand, for one applicant profile."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    w = r.policy["quality_weights"]
+    W = sum(w.values())
+    eps = 0.25
+    profile = {"claim_credibility": 3.0, "agency": 2.0, "outcome_magnitude": 3.0,
+              "shipping_velocity": 4.0, "reciprocity": 1.0}
+    per_item_sd = {"claim_credibility": 0.4, "agency": 0.7, "outcome_magnitude": 0.5,
+                   "shipping_velocity": 0.3, "reciprocity": 0.6}
+    expected = np.sqrt(sum(((w[k] / W) / (profile[k] + eps)) ** 2 * per_item_sd[k] ** 2
+                           for k in w))
+    got = _quality_log_sd_vector([profile], r, per_item_sd)
+    assert abs(got[0] - expected) < 1e-9
+
+    # Monotone in each item's own sd, holding everything else fixed.
+    higher = dict(per_item_sd, agency=1.4)
+    got2 = _quality_log_sd_vector([profile], r, higher)
+    assert got2[0] > got[0]
+
+    # A profile near the top of the scale carries less propagated uncertainty
+    # than the same sigma near the gate floor — the delta-method denominator
+    # (v_ik + eps) is what produces this, not an extra assumption.
+    top = {k: 4.0 for k in w}
+    floor = {k: 2.0 for k in w}
+    uniform_sd = {k: 0.5 for k in w}
+    sd_top = _quality_log_sd_vector([top], r, uniform_sd)[0]
+    sd_floor = _quality_log_sd_vector([floor], r, uniform_sd)[0]
+    assert sd_top < sd_floor
+
+
+def test_decision_stability_uses_calibrated_direction_sd_when_active():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.6, seed=10)
+        r.calibration = calibrate_noise_model(paths, r, attested_independent=True,
+                                              min_double_scored=20, sampling="random")
+    assert r.calibration["provenance"] == "reviewer_disagreement"
+
+    X, q = _stress_pool(n=100)
+    res = decision_stability(X, q, r, k=15, n_draws=25)
+    nm = res["noise_model"]
+    assert nm["direction_score_sd_provenance"] == "reviewer_disagreement"
+    assert nm["direction_score_sd"] == round(r.calibration["direction"]["sigma_hat"], 4)
+    assert nm["calibration"]["n_double_scored"] == r.calibration["n_double_scored"]
+    assert "MEASURED" in nm["caveat"]
+    assert "reviewer disagreement" in nm["caveat"]
+    assert "probability of admission" in nm["caveat"]     # only ever in a negation
+    assert re.search(r"\bnot\b[^.]*probability of admission", nm["caveat"])
+    # Quality stays asserted: no quality_items were supplied to this call.
+    assert nm["quality_log_sd"]["provenance"] == "asserted"
+    assert nm["quality_log_sd"]["per_applicant"] is False
+
+
+def test_decision_stability_calibrates_quality_only_when_items_are_supplied():
+    r = load_rubric(ROOT / "rubric.yaml")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.6, seed=11)
+        r.calibration = calibrate_noise_model(paths, r, attested_independent=True,
+                                              min_double_scored=20)
+    assert r.calibration["provenance"] == "reviewer_disagreement"
+
+    X, q = _stress_pool(n=60)
+    profiles = [{"claim_credibility": 4.0, "agency": 4.0, "outcome_magnitude": 4.0,
+                "shipping_velocity": 4.0, "reciprocity": 4.0} if i % 2 == 0 else
+               {"claim_credibility": 2.0, "agency": 2.0, "outcome_magnitude": 2.0,
+                "shipping_velocity": 2.0, "reciprocity": 2.0} for i in range(60)]
+    res = decision_stability(X, q, r, k=15, n_draws=25, quality_items=profiles)
+    nm = res["noise_model"]
+    assert nm["quality_log_sd"]["provenance"] == "reviewer_disagreement"
+    assert nm["quality_log_sd"]["per_applicant"] is True
+    assert nm["quality_log_sd"]["max"] > nm["quality_log_sd"]["min"]     # non-degenerate
+    td = res["tie_diagnostic"]
+    if td["applicable"]:
+        assert nm["quality_log_sd"]["min"] - 1e-6 <= td["quality_log_sd_at_seat_k"] \
+               <= nm["quality_log_sd"]["max"] + 1e-6
+
+
+def test_calibration_absent_or_rejected_reproduces_the_asserted_default_bit_for_bit():
+    """The critical backward-compatibility guarantee: a fresh rubric (no
+    calibration attempted) and a rubric whose calibration was explicitly
+    rejected both drive decision_stability identically to the pre-calibration
+    implementation — same draws, same output, to the last bit."""
+    r_plain = load_rubric(ROOT / "rubric.yaml")
+    r_rejected = load_rubric(ROOT / "rubric.yaml")
+    r_rejected.calibration = {"provenance": "asserted",
+                              "fallback_reason": "insufficient_double_scored",
+                              "fallback_detail": "not enough data",
+                              "n_double_scored": 4, "n_raters": 2,
+                              "independent_rating_attested": True, "sampling": "random"}
+    X, q = _stress_pool(n=80)
+    a = decision_stability(X, q, r_plain, k=20, n_draws=30, seed=42)
+    b = decision_stability(X, q, r_rejected, k=20, n_draws=30, seed=42)
+    assert a["inclusion_frequency"] == b["inclusion_frequency"]
+    assert a["stable_admits"] == b["stable_admits"]
+    assert a["noise_model"]["direction_score_sd"] == b["noise_model"]["direction_score_sd"]
+    assert a["noise_model"]["direction_score_sd_provenance"] == "asserted"
+    assert b["noise_model"]["direction_score_sd_provenance"] == "asserted"
+    # The rejected case says WHY, the never-attempted case does not overclaim.
+    assert "was attempted and did not activate" in b["noise_model"]["caveat"]
+    assert "was attempted" not in a["noise_model"]["caveat"]
+
+    # This is exactly the branch the banned-phrase scan in
+    # test_no_user_facing_text_calls_inclusion_frequency_a_calibrated_probability
+    # does NOT exercise (that test only ever sees the never-attempted default),
+    # so it is checked here directly against the same regex.
+    bad = re.compile(
+        r"calibrated probab|empirical(ly)? calibrat|probability of admission|"
+        r"admission probability|chance of (getting )?in|likelihood of (being )?select",
+        re.I)
+    text = b["noise_model"]["caveat"]
+    for m in bad.finditer(text):
+        window = text[max(0, m.start() - 70):m.start()]
+        assert re.search(r"\b(not|never|is not)\b[^.]*$", window, re.I), \
+            text[max(0, m.start() - 90):m.end() + 40]
+
+
+def test_calibration_does_not_move_the_deterministic_recommendation():
+    p, r = _scored_pipeline()
+    before = p.stage_c(k=10, n_draws=15)
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.5, seed=12)
+        p.calibrate(paths, attested_independent=True, sampling="random")
+    assert r.calibration["provenance"] == "reviewer_disagreement"
+    after = p.stage_c(k=10, n_draws=15)
+
+    assert before["selected"] == after["selected"]
+    assert before["trace"] == after["trace"]
+    assert before["meta"] == after["meta"]
+    assert before["atypicality"] == after["atypicality"]
+
+
+def test_calibration_does_not_move_specification_sensitivity():
+    p, r = _scored_pipeline()
+    before = p.stage_c(k=10, n_draws=15)
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.5, seed=13)
+        p.calibrate(paths, attested_independent=True, sampling="random")
+    after = p.stage_c(k=10, n_draws=15)
+    assert before["specification_sensitivity"] == after["specification_sensitivity"]
+
+
+def test_calibration_does_not_change_qualification_scores_or_selection_inputs():
+    p, r = _scored_pipeline()
+    before_qual = {a.id: dict(a.quality) for a in p.review_pool()}
+    before_dirs = {a.id: dict(a.directions) for a in p.review_pool()}
+    before_n_qualified = qualified_set(p.review_pool(), r)["n_qualified"]
+    before_audit_len = len(p.store.history())
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.5, seed=14)
+        p.calibrate(paths, attested_independent=True, sampling="random")
+
+    after_qual = {a.id: dict(a.quality) for a in p.review_pool()}
+    after_dirs = {a.id: dict(a.directions) for a in p.review_pool()}
+    after_n_qualified = qualified_set(p.review_pool(), r)["n_qualified"]
+
+    assert before_qual == after_qual
+    assert before_dirs == after_dirs
+    assert before_n_qualified == after_n_qualified
+    # Calibration appends exactly one new event (the calibration itself), and
+    # touches no applicant's score/confirm/override trail.
+    new_events = p.store.history()[before_audit_len:]
+    assert len(new_events) == 1 and new_events[0]["action"] == "calibrate"
+    assert all(e["applicant_id"] != "__calibration__" for e in
+              p.store.history()[:before_audit_len])
+
+
+def test_calibration_never_activates_from_repeated_writes_by_one_reviewer():
+    """End-to-end version of the audit-log guard: apply_scores overwrites a
+    single live rating per cell (never averages), so even calling it twice
+    for the same applicant with the same values could never look like two
+    independent raters to calibrate_noise_model — it never reaches it, since
+    Pipeline.calibrate only ever consumes explicitly-supplied review sheets,
+    never audit.jsonl or app.directions/app.quality history."""
+    p, r = _scored_pipeline()
+    a = p.review_pool()[0]
+    before = dict(a.directions)
+    p.apply_scores([{"id": a.id, "directions": before, "quality": dict(a.quality)}], "t")
+    p.apply_scores([{"id": a.id, "directions": before, "quality": dict(a.quality)}], "t")
+    # Confirms the structural invariant calibration relies on: one live
+    # rating per cell, no averaging, however many times a score is resubmitted —
+    # the audit log accumulates repeat events, but a.directions has one value.
+    assert a.directions == before
+    repeats = [e for e in p.store.history(a.id) if e["item"] in a.directions]
+    assert len(repeats) >= 2                              # the log DOES accumulate
+
+    # calibrate_noise_model's only data source is caller-supplied sheet paths
+    # read through _read_sheet — it has no parameter and no code path that
+    # takes a Store, an audit log, or an Applicant/Pipeline object, so
+    # audit.jsonl's repeated identical writes are structurally unreachable
+    # from it, not merely unused by convention.
+    import inspect
+    from exposure_select import reliability as _rel
+    sig = inspect.signature(_rel.calibrate_noise_model)
+    assert "store" not in sig.parameters and "audit" not in sig.parameters
+    src = inspect.getsource(_rel.calibrate_noise_model)
+    assert "audit" not in src.lower() and "store" not in src.lower()
+
+
+def test_stress_fixture_stable_admits_under_several_plausible_calibrated_sigmas():
+    """Read-only report, not a target: calibration is not tuned to produce a
+    particular count. sigma values here span the plausible reviewer-alpha
+    range (see the planning report's alpha -> sigma table); the count is
+    reported, never asserted to equal anything specific, per instruction not
+    to tune the estimator toward ~25 stable admits."""
+    r = load_rubric(ROOT / "rubric.yaml")
+    X, q = _stress_pool(n=200)
+    report = []
+    for sigma in (0.35, 0.5, 0.65, 0.85):
+        rr = load_rubric(ROOT / "rubric.yaml")
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            paths, _, _ = _dual_review_sheets(d, rr, n=40, sigma=sigma, seed=20)
+            rr.calibration = calibrate_noise_model(paths, rr, attested_independent=True,
+                                                   min_double_scored=20)
+        res = decision_stability(X, q, rr, k=25, n_draws=150)
+        report.append((sigma, rr.calibration["direction"]["sigma_hat"],
+                      len(res["stable_admits"]), res["mean_pairwise_jaccard"]))
+    print("\n  calibrated-sigma stress report (nominal sigma, sigma_hat, "
+         "stable admits, jaccard):")
+    for row in report:
+        print(f"    {row}")
+    # The only assertion: the mechanism runs end to end and produces a valid,
+    # internally consistent count at every plausible calibration level.
+    for sigma, sigma_hat, n_stable, jac in report:
+        assert 0 <= n_stable <= 25
+        assert 0.0 <= jac <= 1.0
 
 
 # --- ablation ----------------------------------------------------------------
@@ -1877,15 +2342,23 @@ def test_decision_stability_declares_its_noise_model_as_asserted():
     assert "probability of admission" in res["framing"]
 
 
-def test_no_stability_number_escapes_without_its_uncalibrated_provenance():
-    """Wherever an inclusion frequency is exposed, the fact that the noise model
-    behind it is ASSERTED must be reachable from the same object a consumer
-    reads. `mean_inclusion_frequency` is the case that matters: it travels into
-    the comparison table, entirely outside `decision_stability`, so a caller
-    reading only the comparison would otherwise see a bare frequency."""
-    p, _ = _scored_pipeline()
-    res = p.stage_c(k=12, n_draws=20)
+def test_no_decision_stability_statistic_escapes_without_provenance_and_calibration_status():
+    """STRENGTHENED invariant (approved to replace the narrower
+    'always-asserted' version this test used to pin): no decision-stability
+    statistic may be exposed without its noise-model PROVENANCE and
+    CALIBRATION STATUS being reachable from the same API object / consumption
+    surface. `mean_inclusion_frequency` is the case that matters most: it
+    travels into the comparison table, entirely outside `decision_stability`,
+    so a caller reading only the comparison must still be able to tell an
+    asserted number from a measured one without going back for the other
+    object.
 
+    Checked under BOTH an asserted run (no calibration data supplied — still
+    the default) and a calibrated run (sufficient, attested, independent
+    dual-review data), so neither branch of the invariant can rot unnoticed.
+    In both cases, inclusion_frequency must never read as a probability of
+    admission.
+    """
     def paths(o, at=""):
         if isinstance(o, dict):
             for k, v in o.items():
@@ -1896,22 +2369,59 @@ def test_no_stability_number_escapes_without_its_uncalibrated_provenance():
         else:
             yield at
 
-    exposing = {"." .join(pp.split(".")[:2]) for pp in paths(res)
+    def exposing_roots(res):
+        found = {".".join(pp.split(".")[:2]) for pp in paths(res)
                 if "inclusion" in pp or "_freq" in pp}
-    assert exposing, "no inclusion frequency found at all — has the payload moved?"
-    for root in exposing:
-        sub = res[root.split(".")[1]]
-        blob = json.dumps(sub, default=str).lower()
-        assert "asserted" in blob or "uncalibrated" in blob, \
-            f"{root} exposes a frequency with no provenance reachable from it"
-        assert "not an empirically calibrated" in blob or \
-               "not empirically calibrated" in blob, \
-            f"{root} does not disclaim empirical calibration"
+        assert found, "no inclusion frequency found at all — has the payload moved?"
+        return {root.split(".")[1] for root in found}
 
-    # And the disclaimer is not merely present somewhere — it is attached to the
-    # comparison metric itself, which is what a reader of that table sees.
-    note = res["comparison"]["metric_notes"]["mean_inclusion_frequency"]
-    assert "ASSERTED" in note and "not an empirically calibrated" in note.lower()
+    def assert_never_a_probability_of_admission(blob):
+        for m in re.finditer(r"probability of admission", blob, re.I):
+            window = blob[max(0, m.start() - 70):m.start()]
+            assert re.search(r"\b(not|never|is not)\b[^.]*$", window, re.I), \
+                blob[max(0, m.start() - 90):m.end() + 40]
+
+    p, r = _scored_pipeline()
+
+    # -- branch 1: asserted — no calibration data supplied, still the default
+    res_a = p.stage_c(k=12, n_draws=20)
+    for key in exposing_roots(res_a):
+        sub = res_a[key]
+        blob = json.dumps(sub, default=str)
+        low = blob.lower()
+        assert '"provenance":"asserted"' in blob.replace(" ", ""), \
+            f"{key}: no reachable provenance: asserted"
+        assert ("not an empirically calibrated" in low or
+                "not empirically calibrated" in low), \
+            f"{key}: asserted result does not disclaim empirical calibration"
+        assert_never_a_probability_of_admission(blob)
+    note_a = res_a["comparison"]["metric_notes"]["mean_inclusion_frequency"]
+    assert "ASSERTED" in note_a and "not an empirically calibrated" in note_a.lower()
+
+    # -- branch 2: calibrated — sufficient, attested, independent dual-review
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        sheet_paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.6, seed=77)
+        p.calibrate(sheet_paths, attested_independent=True, sampling="random")
+    assert r.calibration["provenance"] == "reviewer_disagreement"
+    cal = r.calibration
+    res_b = p.stage_c(k=12, n_draws=20)
+    for key in exposing_roots(res_b):
+        sub = res_b[key]
+        blob = json.dumps(sub, default=str)
+        low = blob.lower()
+        assert '"reviewer_disagreement"' in blob, \
+            f"{key}: no reachable provenance: reviewer_disagreement"
+        assert str(cal["n_double_scored"]) in blob, f"{key}: n_double_scored not reachable"
+        assert str(cal["n_raters"]) in blob, f"{key}: n_raters not reachable"
+        assert cal["estimation_method"] in blob, f"{key}: estimation_method not reachable"
+        assert "sigma_hat" in blob, f"{key}: sigma_hat / calibration metadata not reachable"
+        assert "measured" in low and "reviewer disagreement" in low, \
+            f"{key}: user-facing text does not identify this as measured"
+        assert_never_a_probability_of_admission(blob)
+    note_b = res_b["comparison"]["metric_notes"]["mean_inclusion_frequency"]
+    assert "MEASURED" in note_b and "reviewer disagreement" in note_b.lower()
+    assert "ASSERTED" not in note_b
 
 
 def test_no_user_facing_text_calls_inclusion_frequency_a_calibrated_probability():
@@ -1968,6 +2478,50 @@ def test_no_user_facing_text_calls_inclusion_frequency_a_calibrated_probability(
            "direction_score_sd_provenance" in page
     assert page.count("direction_score_sd_provenance") >= 2, \
         "the provenance is shown on only one screen"
+
+
+def test_no_user_facing_text_calls_a_calibrated_frequency_a_probability_either():
+    """Companion to the test above, exercised under a CALIBRATED run — a
+    measured noise model still does not make inclusion frequency a
+    probability of admission, and the same banned-phrase scan must hold when
+    the payload is describing sigma_hat from real reviewer disagreement, not
+    only when it is describing the asserted constant."""
+    bad = re.compile(
+        r"calibrated probab|empirical(ly)? calibrat|probability of admission|"
+        r"admission probability|chance of (getting )?in|likelihood of (being )?select",
+        re.I)
+
+    def check(label, text):
+        for m in bad.finditer(text):
+            window = text[max(0, m.start() - 70):m.start()]
+            assert re.search(r"\b(not|never|is not)\b[^.]*$", window, re.I), \
+                f"{label}: {text[max(0, m.start() - 90):m.end() + 40]!r}"
+
+    p, r = _scored_pipeline()
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        sheet_paths, _, _ = _dual_review_sheets(d, r, n=40, sigma=0.6, seed=78)
+        p.calibrate(sheet_paths, attested_independent=True, sampling="random")
+    assert r.calibration["provenance"] == "reviewer_disagreement"
+    res = p.stage_c(k=12, n_draws=20)
+
+    def strings(o, at=""):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                yield from strings(v, f"{at}.{k}")
+        elif isinstance(o, list):
+            for i, v in enumerate(o):
+                yield from strings(v, f"{at}[{i}]")
+        elif isinstance(o, str):
+            yield at, o
+
+    n_checked = 0
+    for at, s in strings(res):
+        check(f"calibrated_payload{at}", s)
+        n_checked += 1
+    assert n_checked > 50, "calibrated payload prose was not actually walked"
+    # And it does still say what it is — measured, not asserted.
+    assert "MEASURED" in res["decision_stability"]["noise_model"]["caveat"]
 
 
 def test_the_stable_admit_threshold_is_not_quietly_lowered():
@@ -2505,7 +3059,7 @@ def test_web_server_imports_and_routes_are_wired():
     for route in ("/api/config", "/api/load", "/api/applicant", "/api/score",
                   "/api/queue", "/api/compose", "/api/dashboard", "/api/audit",
                   "/api/reliability", "/api/interaction", "/api/flag",
-                  "/api/document_mapping"):
+                  "/api/document_mapping", "/api/calibrate"):
         assert route in mod.ROUTES and callable(mod.ROUTES[route])
     assert (ROOT / "web" / "index.html").is_file()
     assert "document_types" in mod.api_config({})
@@ -2534,6 +3088,36 @@ def test_web_server_imports_and_routes_are_wired():
     by_file = {s["filename"]: s for s in mp["suggestions"]}
     assert by_file["A0001-linkedin.pdf"]["suggested_applicant_id"] == "A0001"
     assert by_file["nobody-recognisable.pdf"]["suggested_applicant_id"] is None
+
+
+def test_calibration_ui_is_wired_and_the_attestation_is_default_off():
+    """The attestation checkbox is the one control this whole design depends
+    on being trustworthy: blindness of the second rating cannot be inferred
+    from the data, so the UI must never default it on, and the endpoint must
+    never assume it. Static markup + the request path, not a browser."""
+    page = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    assert 'id="calattest"' in page
+    assert 'id="calsheets"' in page and 'multiple' in page.split('id="calsheets"')[1][:80]
+    assert 'id="calrun"' in page
+    assert '/api/calibrate' in page
+    # The checkbox markup must not carry a `checked` attribute — this is a
+    # crude but direct static guard against the default silently flipping.
+    checkbox_tag = page[page.index('id="calattest"') - 40:page.index('id="calattest"') + 20]
+    assert "checked" not in checkbox_tag
+
+    # calibrated vs fallback states are both rendered, not just the happy path.
+    assert "renderCalibration" in page
+    assert "did not activate" in page or "asserted fallback" in page
+    assert "measured from reviewer disagreement" in page.lower()
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_serve2", ROOT / "serve.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    import inspect
+    src = inspect.getsource(mod.api_calibrate)
+    assert "attested_independent" in src
+    assert 'payload.get("attested_independent")' in src   # defaults falsy, never assumed True
 
 
 def test_cli_refuses_to_fabricate_directions():

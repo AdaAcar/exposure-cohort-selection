@@ -199,6 +199,26 @@ def api_reliability(payload):
     return reliability_report(paths, _rubric())
 
 
+def api_calibrate(payload):
+    """Estimate the Stage-C decision-stability noise model from independent
+    dual-review sheets. `attested_independent` defaults False and must be set
+    explicitly by the caller — the UI's attestation checkbox is default-off
+    for the same reason: blindness of the second rating cannot be inferred
+    from the sheets themselves, so it is never assumed on the operator's
+    behalf. Falls back explicitly to `provenance: "asserted"` with a named
+    reason when the sufficiency gates are not met; never raises on
+    insufficient or malformed input."""
+    p = _pipe()
+    paths = []
+    for i, content in enumerate(payload["sheets"]):
+        f = Path(p.out) / f"_calibration_rater{i + 1}.csv"
+        f.write_text(content, encoding="utf-8")
+        paths.append(str(f))
+    return p.calibrate(paths,
+                       attested_independent=bool(payload.get("attested_independent")),
+                       sampling=payload.get("sampling", "unknown"))
+
+
 def api_interaction(payload):
     log = InteractionLog(_pipe().out)
     log.record(Interaction(payload["member_a"], payload["member_b"],
@@ -223,6 +243,7 @@ ROUTES = {
     "/api/reliability": api_reliability, "/api/interaction": api_interaction,
     "/api/audit": api_audit, "/api/flag": api_flag,
     "/api/document_mapping": api_document_mapping,
+    "/api/calibrate": api_calibrate,
 }
 
 

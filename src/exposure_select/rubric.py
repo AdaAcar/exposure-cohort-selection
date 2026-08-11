@@ -22,6 +22,13 @@ class Rubric:
     specification_sensitivity: dict = field(default_factory=dict)
     research: dict = field(default_factory=dict)
     robustness: dict = field(default_factory=dict)   # legacy, see _migrate_robustness
+    # Computed reviewer-noise calibration (reliability.calibrate_noise_model),
+    # NOT loaded from rubric.yaml — load_rubric never sets this, so a fresh
+    # rubric is always the asserted noise model. It is a versioned artefact a
+    # caller (Pipeline.calibrate) attaches explicitly once dual-review data
+    # exist; see decision_stability's module docs for why it stays separate
+    # from the operator's rubric.yaml.
+    calibration: dict = field(default_factory=dict)
 
     @property
     def direction_keys(self) -> list[str]:

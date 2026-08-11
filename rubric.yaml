@@ -252,11 +252,18 @@ triage:
 # plausible measurement and estimation noise, holding the model specification
 # fixed?" The model family is NOT varied here; that is the other analysis.
 #
-# THE NOISE MODEL BELOW IS ASSERTED, NOT MEASURED. direction_score_sd in
-# particular is doing most of the work in how diffuse the result looks, and
-# nobody has yet checked it against what reviewers actually disagree by. Until
-# that is done (see TODO.md, "Calibrate the decision-stability noise model"),
-# inclusion frequency is conditional on a guess, and is reported as such.
+# THE NOISE MODEL BELOW IS THE ASSERTED FALLBACK, NOT A MEASUREMENT.
+# direction_score_sd and quality_log_sd are doing most of the work in how
+# diffuse the result looks. An operator can now replace them with an
+# empirical estimate from independent dual-review sheets
+# (reliability.calibrate_noise_model, wired to Pipeline.calibrate / the
+# Cohort tab's "Reviewer-noise calibration" card) — but that estimate is a
+# separate, VERSIONED, COMPUTED artefact (out/calibration.json), never
+# written back here. This file stays the operator's configuration and the
+# explicit fallback for whenever calibration data are insufficient,
+# non-independent, or simply haven't been supplied yet; in every one of
+# those cases decision_stability keeps using exactly the constants below,
+# and says so.
 decision_stability:
   n_draws: 200
   direction_score_sd: 0.5           # rubric points, per direction item, ASSERTED
